@@ -5,6 +5,8 @@
 package model
 
 import (
+	"time"
+
 	"github.com/google/uuid"
 
 	"github.com/ShtyroffI/tripgo-lab/internal/domain/trip"
@@ -27,5 +29,19 @@ func (in CreateTripInput) Params() trip.Params {
 		Start:    in.Start,
 		End:      in.End,
 		Price:    in.Price,
+	}
+}
+
+// AddPositionInput: что нужно usecase для записи координаты поездки
+type AddPositionInput struct {
+	Coordinates trip.Point
+	RecordedAt  time.Time
+}
+
+// Params переводит вход в параметры доменной модели
+func (in AddPositionInput) Params() trip.PositionParams {
+	return trip.PositionParams{
+		Coordinates: in.Coordinates,
+		RecordedAt:  in.RecordedAt,
 	}
 }
