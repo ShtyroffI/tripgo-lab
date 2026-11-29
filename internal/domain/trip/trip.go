@@ -39,8 +39,9 @@ type Trip struct {
 
 	Status Status
 
-	StartedAt  time.Time
-	FinishedAt *time.Time
+	StartedAt      time.Time
+	FinishedAt     *time.Time
+	LastPositionAt *time.Time
 }
 
 // Params: из чего создаётся новая поездка
@@ -107,5 +108,13 @@ func (t *Trip) Finish(at time.Time) error {
 	finishedAt := at.UTC()
 	t.Status = StatusCompleted
 	t.FinishedAt = &finishedAt
+	return nil
+}
+
+// CanRecordPosition проверяет, можно ли записывать координаты в поездку
+func (t Trip) CanRecordPosition() error {
+	if t.Status != StatusActive {
+		return ErrTripCompleted
+	}
 	return nil
 }

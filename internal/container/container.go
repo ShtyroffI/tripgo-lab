@@ -14,27 +14,35 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ShtyroffI/tripgo-lab/internal/config"
+	"github.com/ShtyroffI/tripgo-lab/internal/gateway/push"
 	"github.com/ShtyroffI/tripgo-lab/internal/http/middleware"
 	"github.com/ShtyroffI/tripgo-lab/internal/http/server"
 	"github.com/ShtyroffI/tripgo-lab/internal/http/service"
+	httpaddpos "github.com/ShtyroffI/tripgo-lab/internal/http/trip/addposition"
 	httpcreate "github.com/ShtyroffI/tripgo-lab/internal/http/trip/create"
 	httpfinish "github.com/ShtyroffI/tripgo-lab/internal/http/trip/finish"
 	httpget "github.com/ShtyroffI/tripgo-lab/internal/http/trip/get"
+	httplistpos "github.com/ShtyroffI/tripgo-lab/internal/http/trip/listpositions"
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/postgres"
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/postgres/transaction"
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/telemetry"
 	triprepo "github.com/ShtyroffI/tripgo-lab/internal/repository/trip"
+	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/addposition"
 	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/create"
 	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/finish"
 	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/get"
+	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/listpositions"
+	"github.com/ShtyroffI/tripgo-lab/internal/worker/positions"
 )
 
 type Container struct {
 	Log    *slog.Logger
 	Server *http.Server
 
-	telemetry *telemetry.Telemetry
-	pool      *pgxpool.Pool
+	telemetry  *telemetry.Telemetry
+	pool       *pgxpool.Pool
+	positions  *positions.Pool
+	pushClient *push.Client
 }
 
 // New собирает сервис. ctx нужен для подключения к бд при старте
@@ -71,54 +79,99 @@ func build(ctx context.Context, cfg config.Config, log *slog.Logger, tel *teleme
 		return nil, err
 	}
 
-	srv, err := buildServer(cfg, log, tel, pool)
+	srv, posPool, pushClient, err := buildServer(cfg, log, tel, pool)
 	if err != nil {
 		pool.Close()
 		return nil, err
 	}
 
-	return &Container{Log: log, Server: srv, telemetry: tel, pool: pool}, nil
+	return &Container{
+		Log:        log,
+		Server:     srv,
+		telemetry:  tel,
+		pool:       pool,
+		positions:  posPool,
+		pushClient: pushClient,
+	}, nil
 }
 
-func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, pool *pgxpool.Pool) (*http.Server, error) {
+func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, pool *pgxpool.Pool) (*http.Server, *positions.Pool, *push.Client, error) {
 	txManager := transaction.New(pool)
 	trips := triprepo.New(txManager, cfg.DatabaseQueryTimeout)
 
 	tripMetrics, err := telemetry.NewTripMetrics(tel.MeterProvider, trips)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
+
+	posMetrics, err := telemetry.NewPositionMetrics(tel.MeterProvider)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	pushClient := push.New(push.Config{
+		BaseURL:        cfg.PushHTTPURL,
+		Timeout:        cfg.PushRequestTimeout,
+		TracerProvider: tel.TracerProvider,
+		Propagator:     tel.Propagator,
+	})
+
+	posPool := positions.New(trips, pushClient, posMetrics, log, positions.Config{
+		CheckInterval:  cfg.PositionCheckInterval,
+		StaleAfter:     cfg.PositionStaleAfter,
+		Workers:        cfg.PositionWorkers,
+		QueueSize:      cfg.PositionQueueSize,
+		RequestTimeout: cfg.PushRequestTimeout,
+		TracerProvider: tel.TracerProvider,
+	})
 
 	createUC := create.New(trips, txManager, tripMetrics, log)
 	getUC := get.New(trips)
 	finishUC := finish.New(trips, txManager, tripMetrics, log)
+	addPosUC := addposition.New(trips, txManager, posPool, tripMetrics, log)
+	listPosUC := listpositions.New(trips)
 
 	httpMetrics, err := middleware.Metrics(tel.MeterProvider)
 	if err != nil {
-		return nil, err
+		pushClient.Close()
+		return nil, nil, nil, err
 	}
 
-	return server.New(cfg.HTTPAddr, server.Handlers{
-		Create:  httpcreate.New(createUC, log),
-		Get:     httpget.New(getUC, log),
-		Finish:  httpfinish.New(finishUC, log),
-		Service: service.New(pool, cfg.DatabaseQueryTimeout),
+	srv := server.New(cfg.HTTPAddr, server.Handlers{
+		Create:        httpcreate.New(createUC, log),
+		Get:           httpget.New(getUC, log),
+		Finish:        httpfinish.New(finishUC, log),
+		AddPosition:   httpaddpos.New(addPosUC, log),
+		ListPositions: httplistpos.New(listPosUC, log),
+		Service:       service.New(pool, cfg.DatabaseQueryTimeout),
 	}, log,
 		// Порядок фиксирован заданием: Recover → Tracing → Logging → Metrics
 		middleware.Recover(log),
 		middleware.Tracing(tel.TracerProvider, tel.Propagator),
 		middleware.Logging(log),
 		httpMetrics,
-	), nil
+	)
+
+	return srv, posPool, pushClient, nil
 }
 
-// Close освобождает ресурсы после остановки HTTP-сервера: сначала
-// дописывает телеметрию (последний сбор метрик ходит в бд), потом
-// закрывает пул. Телеметрия не критичная зависимость: если коллектор
-// недоступен, остаток данных теряется, это Warn, а не ошибка остановки
+// Start запускает фоновый сканер устаревших координат и пул воркеров
+func (c *Container) Start(ctx context.Context) {
+	c.positions.Start(ctx)
+}
+
+// Close освобождает ресурсы после остановки HTTP-сервера:
+// сначала останавливает сканер и воркеров, затем дописывает телеметрию
+// (последний сбор метрик ходит в бд), закрывает HTTP-клиент Push Service и пул бд.
+// Телеметрия не критичная зависимость: если коллектор недоступен,
+// остаток данных теряется, это Warn, а не ошибка остановки
 func (c *Container) Close(ctx context.Context) {
+	if err := c.positions.Stop(ctx); err != nil {
+		c.Log.Warn("position worker pool shutdown timed out", "error", err)
+	}
 	if err := c.telemetry.Shutdown(ctx); err != nil {
 		c.Log.Warn("telemetry shutdown failed, unsent data dropped", "error", err)
 	}
+	c.pushClient.Close()
 	c.pool.Close()
 }

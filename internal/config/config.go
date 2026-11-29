@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strconv"
 	"time"
@@ -29,6 +30,14 @@ type Config struct {
 	OtelExporterProtocol   string
 	OtelResourceAttributes string
 	OtelTracesSampler      string
+
+	PositionCheckInterval time.Duration
+	PositionStaleAfter    time.Duration
+	PositionWorkers       int
+	PositionQueueSize     int
+
+	PushHTTPURL        string
+	PushRequestTimeout time.Duration
 
 	// ServiceVersion не из окружения: версию сборки проставляет main
 	// (go build -ldflags "-X main.version=...")
@@ -96,6 +105,20 @@ func (l *loader) int32(name string) int32 {
 	return int32(n)
 }
 
+func (l *loader) int(name string) int {
+	v := os.Getenv(name)
+	if v == "" {
+		l.errs = append(l.errs, fmt.Errorf("%s: переменная не задана", name))
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		l.errs = append(l.errs, fmt.Errorf("%s: не похоже на число (%q): %w", name, v, err))
+		return 0
+	}
+	return n
+}
+
 func Load() (Config, error) {
 	l := &loader{}
 
@@ -116,6 +139,14 @@ func Load() (Config, error) {
 		OtelExporterProtocol:   l.string("OTEL_EXPORTER_OTLP_PROTOCOL"),
 		OtelResourceAttributes: l.string("OTEL_RESOURCE_ATTRIBUTES"),
 		OtelTracesSampler:      l.string("OTEL_TRACES_SAMPLER"),
+
+		PositionCheckInterval: l.duration("POSITION_CHECK_INTERVAL"),
+		PositionStaleAfter:    l.duration("POSITION_STALE_AFTER"),
+		PositionWorkers:       l.int("POSITION_WORKERS"),
+		PositionQueueSize:     l.int("POSITION_QUEUE_SIZE"),
+
+		PushHTTPURL:        l.string("PUSH_HTTP_URL"),
+		PushRequestTimeout: l.duration("PUSH_REQUEST_TIMEOUT"),
 	}
 
 	// Смысл проверяем, только если всё разобралось, иначе нули от ошибок
@@ -156,6 +187,26 @@ func (c Config) validate() []error {
 	if c.OtelExporterProtocol != OtelProtocolHTTP && c.OtelExporterProtocol != OtelProtocolGRPC {
 		errs = append(errs, fmt.Errorf("OTEL_EXPORTER_OTLP_PROTOCOL: поддерживаются %q и %q, задано %q",
 			OtelProtocolHTTP, OtelProtocolGRPC, c.OtelExporterProtocol))
+	}
+	if c.PositionCheckInterval <= 0 {
+		errs = append(errs, errors.New("POSITION_CHECK_INTERVAL: должен быть больше 0"))
+	}
+	if c.PositionStaleAfter <= 0 {
+		errs = append(errs, errors.New("POSITION_STALE_AFTER: должен быть больше 0"))
+	}
+	if c.PositionWorkers < 1 {
+		errs = append(errs, errors.New("POSITION_WORKERS: должен быть не меньше 1"))
+	}
+	if c.PositionQueueSize < 1 {
+		errs = append(errs, errors.New("POSITION_QUEUE_SIZE: должен быть не меньше 1"))
+	}
+	if c.PushRequestTimeout <= 0 {
+		errs = append(errs, errors.New("PUSH_REQUEST_TIMEOUT: должен быть больше 0"))
+	}
+	if u, err := url.ParseRequestURI(c.PushHTTPURL); err != nil ||
+		(u.Scheme != "http" && u.Scheme != "https") ||
+		u.Host == "" {
+		errs = append(errs, fmt.Errorf("PUSH_HTTP_URL: ожидается http или https URL с хостом, задано %q", c.PushHTTPURL))
 	}
 	return errs
 }

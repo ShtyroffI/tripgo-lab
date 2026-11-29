@@ -42,6 +42,10 @@ func run() error {
 		return fmt.Errorf("build service: %w", err)
 	}
 
+	// Передаём фоновый контекст: при SIGINT сначала штатно останавливается HTTP-сервер,
+	// а затем c.Close(ctx) останавливает сканер и даёт воркерам доработать очередь
+	c.Start(context.Background())
+
 	serverErr := make(chan error, 1)
 	go func() {
 		c.Log.Info("service started", "addr", cfg.HTTPAddr, "version", version)
