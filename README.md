@@ -4,6 +4,33 @@
 как поднять сервис и прогнать тесты, какие переменные окружения он читает, как
 устроен код, что сделано в каждой работе и какие приняты решения.
 
+## Лабораторная работа 3: координаты и опрос устаревших поездок
+
+Сервис принимает координаты активных поездок, отдаёт маршрут и фоново
+опрашивает водителей, от которых давно не приходили обновления.
+
+Сделано:
+
+- ручки `POST /api/v1/trips/{tripId}/positions` (`201`) и
+  `GET /api/v1/trips/{tripId}/positions` (`200`) по контракту OpenAPI
+  (`addposition`, `listpositions`);
+- миграции `00003_add_trip_positions.sql` (колонка `last_position_at` и таблица
+  `trip_positions`) и `00004_create_trips_stale_idx.sql` (частичный индекс
+  `trips_active_stale_idx` через `CREATE INDEX CONCURRENTLY` без транзакции);
+- HTTP-клиент Push Service (`internal/gateway/push`) с изолированным
+  транспортом, `otelhttp`, таймаутом `PUSH_REQUEST_TIMEOUT` и одной попыткой без
+  ретраев;
+- фоновый сканер и пул воркеров (`internal/worker/positions`) с буферизованной
+  очередью, дедупликацией и отменой через `inFlight` с токеном поколения
+  (подробности в разделе «Опрос устаревших поездок»);
+- телеметрия ЛР3: 6 новых метрик, клиентский спан `POST /api/v1/push`,
+  связь спанов `positions.scan` → `positions.request`;
+- unit-тесты на новые компоненты (включая `goleak` в `internal/worker/positions`)
+  и интеграционные тесты репозитория (включая `EXPLAIN` для
+  `trips_active_stale_idx`).
+
+Задания со звёздочкой не делались.
+
 ## Лабораторная работа 2: архитектура, тесты, observability
 
 Снаружи сервис ведёт себя так же, как после работы 1: те же ручки, контракт
@@ -106,6 +133,12 @@ PostgreSQL 16 в контейнере (`testcontainers-go`) и накатыва�
 | невалидное тело → `400 invalid_request` | `TestHandler_CreateTrip_InvalidBody_400InvalidRequest`; домен: `TestParamsValidate` |
 | ошибка репозитория → `500` без деталей в ответе | `TestUsecase_Create_RepositoryError`, `TestUsecase_Finish_RepositoryError`, `TestUsecase_Get_Errors`; `TestHandler_*_Errors`, `TestHandler_CreateTrip_UsecaseErrors`; `domainerror`: `TestProblem_UnknownErrorHidesDetails`, `TestWrite` |
 | откат обоих `INSERT` при ошибке | `TestCreateRollsBackBothInsertsOnHistoryFailure` |
+| сохранение координаты активной поездки | `domain`: `TestNewPosition`, `TestCanRecordPosition`; `usecase/trip/addposition`: `TestUsecase_Add_Success`; `http/trip/addposition`: `TestHandler_CreateTripPosition_Created`, `TestHandler_CreateTripPosition_ZeroCoordinatesAccepted`; репозиторий: `TestSavePositionUpdatesLastPositionAtWithoutGoingBackwards`, `TestSavePositionRollsBackTransactionOnError` |
+| координата на несуществующую/завершённую поездку | `usecase/trip/addposition`: `TestUsecase_Add_TripNotFound`, `TestUsecase_Add_TripCompleted`; `http/trip/addposition`: `TestHandler_CreateTripPosition_UsecaseErrors`, `TestHandler_CreateTripPosition_InvalidBody_400InvalidRequest` |
+| список координат поездки | `usecase/trip/listpositions`: `TestUsecase_List_Success`, `TestUsecase_List_TripNotFound`, `TestUsecase_List_RepositoryError`; `http/trip/listpositions`: `TestHandler_ListTripPositions_Empty`, `TestHandler_ListTripPositions_NonEmpty`, `TestHandler_ListTripPositions_Errors` |
+| выборка устаревших поездок и индекс | `TestFindStaleActiveFiltersAndOrdersByOldest`, `TestFindStaleActiveUsesIndex` |
+| клиент Push Service и конфиг ЛР3 | `gateway/push`: `TestRequestPosition_Accepted`, `TestRequestPosition_BadRequest`, `TestRequestPosition_TooManyRequestsWithRetryAfter`, `TestRequestPosition_ServiceUnavailableSingleAttempt`, `TestRequestPosition_TransportErrors`, `TestRequestPosition_TracingAndContextPropagation`, `TestClient_Close`; `config`: `TestLoadInvalidPositionAndPush` |
+| фоновый пул опроса, дедупликация, переполнение очереди, остановка и отсутствие утечек горутин (`goleak`) | `worker/positions`: `TestMain` (`goleak.VerifyTestMain`), `TestPool_Deduplication`, `TestPool_CancelBeforeWorkerReadsQueue`, `TestPool_CancelAndReenqueueDoesNotReviveOldJob`, `TestPool_QueueOverflowDropsWithoutBlockingScanner`, `TestPool_FixedWorkerPoolConcurrency`, `TestPool_GracefulShutdownDrainsQueue`, `TestPool_ForcedShutdownOnCancelledContext`, `TestPool_SpanLinkAndRootSpan`, `TestPool_DefaultRealTickerNoLeak` |
 
 Покрытие `internal/domain` и `internal/usecase`: 100%.
 
@@ -114,20 +147,22 @@ PostgreSQL 16 в контейнере (`testcontainers-go`) и накатыва�
 ### Слои
 
 ```
-cmd/trip-service/        main: конфиг → container.New → запуск → сигнал → остановка
+cmd/trip-service/        main: конфиг → container.New → c.Start → сигнал → shutdown
 internal/
   config/                разбор и проверка переменных окружения
   container/             создаёт все реализации и связывает их
-  domain/trip/           поездка, статусы, переход Finish, правила, доменные ошибки
-  model/                 структуры между слоями (CreateTripInput)
-  usecase/trip/          create, get, finish: бизнес-сценарии
+  domain/trip/           поездка, координаты (Position), статусы, правила, доменные ошибки
+  model/                 структуры между слоями (CreateTripInput, AddPositionInput)
+  usecase/trip/          create, get, finish, addposition, listpositions: бизнес-сценарии
   http/
-    trip/                create, get, finish: пакет на ручку
+    trip/                create, get, finish, addposition, listpositions: пакет на ручку
     service/             /health, /ready
     server/              роутер chi, http.Server, таймауты
     domainerror/         ошибка → problem+json, одно место
     middleware/          Recover, Tracing, Logging, Metrics
-    response/            запись JSON и перевод поездки в тип контракта
+    response/            запись JSON и перевод поездки/координат в тип контракта
+  gateway/push/          HTTP-клиент Push Service (POST /api/v1/push, otelhttp)
+  worker/positions/      фоновый сканер устаревших поездок и пул воркеров
   repository/trip/       SQL на squirrel + pgx
   infra/
     postgres/            пул pgx и инструментирование запросов
@@ -229,6 +264,71 @@ container ──► всё (единственное место сборки)  �
   `api.Trip` общие для трёх ручек, поэтому у `get` и `finish` нет своих
   `convert.go`.
 
+## Опрос устаревших поездок
+
+Фоновый контур (`internal/worker/positions`) периодически ищет активные
+поездки без свежих координат и отправляет водителям команду
+`REQUEST_POSITION` через Push Service (`internal/gateway/push`):
+
+```
+сканер (tick POSITION_CHECK_INTERVAL)
+  │  FindStaleActive(POSITION_STALE_AFTER)
+  ▼
+inFlight[tripID] = token ──► очередь (chan job, POSITION_QUEUE_SIZE) ──► воркеры (POSITION_WORKERS) ──► Push Service (POST /api/v1/push)
+  ▲                                                                                                        (таймаут PUSH_REQUEST_TIMEOUT)
+  │  Cancel(tripID) удаляет запись из inFlight
+POST /api/v1/trips/{tripId}/positions (usecase addposition)
+```
+
+### Конфигурация
+
+| Переменная | Что задаёт | Ограничения |
+|---|---|---|
+| `POSITION_CHECK_INTERVAL` | период запуска сканера | `> 0` |
+| `POSITION_STALE_AFTER` | порог устаревания `COALESCE(last_position_at, started_at)` | `> 0` |
+| `POSITION_WORKERS` | количество горутин-воркеров | `>= 1` |
+| `POSITION_QUEUE_SIZE` | ёмкость буферизованной очереди задач | `>= 1` |
+| `PUSH_HTTP_URL` | базовый URL Push Service (`POST /api/v1/push`) | `http`/`https` URL с хостом |
+| `PUSH_ADMIN_URL` | админ-URL мок-сервера Push Service (в `.env` для окружения `tripgoctl`; сам сервис не читает) | — |
+| `PUSH_REQUEST_TIMEOUT` | таймаут одного HTTP-запроса в Push Service | `> 0` |
+
+### Очередь, дедупликация и отмена
+
+- **Переполнение очереди.** Запись в `queue` выполняется неблокирующим `select` с
+  веткой `default`. Если буфер заполнен, задача отбрасывается: сканер и HTTP
+  API не блокируются. При дропе увеличиваются счётчики
+  `tripgo.stale_checks{result="dropped"}` и
+  `tripgo.position_requests{result="dropped"}`, в лог пишется `Warn` с
+  `trip_id` и `driver_id`.
+- **Дедупликация и отмена через `inFlight` с токеном поколения.** Перед
+  отправкой в очередь сканер под мьютексом проверяет `inFlight[tripID]`. Если
+  поездка уже в очереди или обрабатывается воркером, дубль не ставится
+  (`tripgo.stale_checks{result="duplicate"}`). При постановке задаче выдаётся
+  монотонный `token`. После успешного `POST /api/v1/trips/{tripId}/positions`
+  usecase вызывает `Cancel(tripID)`, удаляющий запись из `inFlight`: воркер,
+  доставая задачу из очереди, сверяет `inFlight[tripID] == job.token` и
+  пропускает отменённую задачу. По завершении обработки воркер удаляет из
+  `inFlight` только свой `token`, чтобы не затереть задачу нового поколения.
+
+### Graceful shutdown и утечки горутин
+
+По сигналу `SIGINT` / `SIGTERM` остановка идёт в следующем порядке (общий
+бюджет `SHUTDOWN_TIMEOUT`):
+
+1. `http.Server.Shutdown(ctx)` — перестаём принимать новые запросы и ждём
+   текущие (включая `POST .../positions`, которые могут вызывать `Cancel`).
+2. Остановка сканера (`scannerCancel` + ожидание `scannerWg`) и закрытие
+   `queue`.
+3. Доработка оставшихся задач в очереди воркерами (`workersWg`). При истечении
+   `ctx` отменяется `workersCancel`, обрывая активные HTTP-запросы.
+4. `telemetry.Shutdown(ctx)` — дозапись накопленных трейсов и последний сбор
+   метрик (`tripgo.trips.active` ходит в БД).
+5. `pushClient.Close()` — закрытие idle-соединений HTTP-клиента Push Service.
+6. `pool.Close()` — закрытие пула PostgreSQL.
+
+Отсутствие утечек горутин во всех режимах работы и остановки проверяет
+`goleak.VerifyTestMain` в `internal/worker/positions/main_test.go`.
+
 ## Observability
 
 Сервис отдаёт метрики и трейсы по OTLP в коллектор из окружения `tripgoctl`,
@@ -257,6 +357,11 @@ Prometheus, ни Jaeger, только OpenTelemetry. Ссылки на инте�
 - Каждый запрос в БД — дочерний спан (`otelpgx` на уровне пула) с
   `db.operation.name` и `db.collection.name`. Репозиторий про телеметрию не
   знает.
+- Фоновый опрос: спан сканера `positions.scan` и корневой спан воркера
+  `positions.request` связаны через `SpanLink` (`positions.scan` →
+  `positions.request`), чтобы трейс сканирования не держался открытым на время
+  выполнения очереди. Внутри `positions.request` транспорт `otelhttp` создаёт
+  клиентский спан `POST /api/v1/push` и прокидывает `traceparent` в Push Service.
 - Ошибка помечает спан `codes.Error` и пишет `error.type`: для ответа 5xx код
   статуса, для ошибки БД код SQLSTATE (например, `23505` у занятого водителя).
 - Сэмплирование задаёт `OTEL_TRACES_SAMPLER`.
@@ -271,6 +376,12 @@ Prometheus, ни Jaeger, только OpenTelemetry. Ссылки на инте�
 | `tripgo.trips.created` | counter | — |
 | `tripgo.trips.completed` | counter | — |
 | `tripgo.trips.active` | gauge | — |
+| `tripgo.positions.saved` | counter | — |
+| `tripgo.stale_checks` | counter | `result` (`queued`, `duplicate`, `dropped`) |
+| `tripgo.position_requests.queue.size` | gauge | — |
+| `tripgo.position_requests.workers.active` | gauge | — |
+| `tripgo.position_requests` | counter | `result` (`success`, `error`, `dropped`) |
+| `tripgo.position_requests.duration` | histogram, с | `result` (`success`, `error`) |
 
 В `http.route` только шаблон маршрута: если класть туда путь с `tripId`, на
 каждую поездку заведётся своя временная серия, метрика перестанет
@@ -350,6 +461,10 @@ curl -sS -i localhost:8080/ready
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` или `grpc` |
 | `OTEL_RESOURCE_ATTRIBUTES` | `service.namespace`, `deployment.environment` |
 | `OTEL_TRACES_SAMPLER` | сэмплер трейсов, например `parentbased_always_on` |
+| `POSITION_CHECK_INTERVAL`, `POSITION_STALE_AFTER` | период сканера и порог устаревания координат |
+| `POSITION_WORKERS`, `POSITION_QUEUE_SIZE` | число воркеров и размер очереди опроса |
+| `PUSH_HTTP_URL`, `PUSH_REQUEST_TIMEOUT` | адрес Push Service и таймаут одного запроса (см. «Опрос устаревших поездок») |
+| `PUSH_ADMIN_URL` | админ-URL мок-сервера Push Service в `.env` (сервис не читает) |
 
 `OTEL_*` — стандартные переменные OpenTelemetry: адрес, атрибуты и сэмплер
 SDK читает из окружения сам, сервис только проверяет, что они заданы.
@@ -375,6 +490,11 @@ curl -sS -i -X POST localhost:8080/api/v1/trips \
 # тот же запрос ещё раз: 409 driver_busy
 
 curl -sS localhost:8080/api/v1/trips/$TRIP_ID | jq
+curl -sS -i -X POST localhost:8080/api/v1/trips/$TRIP_ID/positions \
+  -H 'content-type: application/json' \
+  -d '{"coordinates":{"latitude":59.9350,"longitude":30.3300},
+       "recorded_at":"2026-11-29T18:00:00Z"}'                 # 201
+curl -sS localhost:8080/api/v1/trips/$TRIP_ID/positions | jq  # 200
 curl -sS -i -X POST localhost:8080/api/v1/trips/$TRIP_ID/finish   # 200
 curl -sS -i -X POST localhost:8080/api/v1/trips/$TRIP_ID/finish   # 409 trip_completed
 curl -sS -i localhost:8080/health
@@ -492,9 +612,10 @@ usecase не зависит от OpenTelemetry, а в тестах мок про
 не в JSON.
 
 **Остановка.** По сигналу: `http.Server.Shutdown` (перестаём принимать
-запросы, ждём текущие), затем отправка оставшейся телеметрии, затем закрытие
-пула. Телеметрия раньше пула, потому что последний сбор метрик ходит в бд за
-`tripgo.trips.active`. Общий бюджет `SHUTDOWN_TIMEOUT`.
+запросы, ждём текущие), затем остановка сканера и доработка очереди воркерами,
+затем отправка оставшейся телеметрии, затем закрытие HTTP-клиента Push Service
+и пула БД. Телеметрия раньше пула, потому что последний сбор метрик ходит в бд
+за `tripgo.trips.active`. Общий бюджет `SHUTDOWN_TIMEOUT`.
 
 **`/health` и `/ready`.** `/health` отвечает `200`, пока жив процесс, и не
 ходит в БД: иначе оркестратор перезапускал бы здоровый сервис из-за проблем
