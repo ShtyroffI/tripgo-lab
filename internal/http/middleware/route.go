@@ -8,7 +8,17 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
+	"go.opentelemetry.io/otel/trace"
 )
+
+type spanContextKey struct{}
+
+// spanContextHolder передаёт SpanContext из Tracing обратно в Recover:
+// Tracing создаёт спан глубже по цепочке, но при панике контекст исходного
+// запроса r в Recover остаётся без спана.
+type spanContextHolder struct {
+	sc trace.SpanContext
+}
 
 // routePattern: шаблон сработавшего маршрута (/api/v1/trips/{tripId}).
 // Известен после того, как роутер обработал запрос. Пусто, если маршрут

@@ -32,10 +32,10 @@ run:
 lint:
 	golangci-lint run ./...
 
-# Все тесты: unit и интеграционные (PostgreSQL поднимает testcontainers).
+# Только unit-тесты (без Docker и PostgreSQL; интеграционные — make test-integration).
 # В конце печатаем общее покрытие и покрытие domain + usecase
 test:
-	go test -race -tags integration -coverprofile=coverage.out ./...
+	go test -race -coverprofile=coverage.out ./...
 	@echo "Покрытие, всего:"
 	@go tool cover -func=coverage.out | tail -1
 	@grep -E '^mode:|$(CORE_PKGS_RE)' coverage.out > coverage.core.out

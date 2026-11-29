@@ -20,6 +20,9 @@ func Tracing(tp trace.TracerProvider, propagator propagation.TextMapPropagator) 
 		named := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ww := wrap(w, r)
 			span := trace.SpanFromContext(r.Context())
+			if holder, ok := r.Context().Value(spanContextKey{}).(*spanContextHolder); ok && holder != nil {
+				holder.sc = span.SpanContext()
+			}
 
 			status := http.StatusInternalServerError
 			defer func() {

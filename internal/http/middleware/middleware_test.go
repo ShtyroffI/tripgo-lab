@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/ShtyroffI/tripgo-lab/internal/http/middleware"
+	"github.com/ShtyroffI/tripgo-lab/internal/infra/telemetry"
 )
 
 const tripRoute = "/api/v1/trips/{tripId}"
@@ -43,7 +44,7 @@ func newRouter(t *testing.T, status int, panics bool) testEnv {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	logs := &bytes.Buffer{}
-	log := slog.New(slog.NewJSONHandler(logs, nil))
+	log := telemetry.NewLogger(logs, slog.LevelDebug, "trip-service")
 
 	metricsMW, err := middleware.Metrics(mp)
 	require.NoError(t, err)
@@ -157,6 +158,15 @@ func TestRecoverReturns500AndLogsPanic(t *testing.T) {
 	// Значение паники и стектрейс только в логе, не в ответе
 	assert.NotContains(t, rec.Body.String(), "boom")
 
+	ended := env.spans.Ended()
+	require.Len(t, ended, 1)
+	assert.Equal(t, codes.Error, ended[0].Status().Code)
+	sc := ended[0].SpanContext()
+	require.True(t, sc.IsValid())
+
+	wantTraceID := sc.TraceID().String()
+	wantSpanID := sc.SpanID().String()
+
 	var panicLogged, requestLogged bool
 	for _, r := range logRecords(t, env.logs) {
 		switch r["msg"] {
@@ -164,17 +174,42 @@ func TestRecoverReturns500AndLogsPanic(t *testing.T) {
 			panicLogged = true
 			assert.Equal(t, "boom", r["panic"])
 			assert.NotEmpty(t, r["stack"])
+			assert.Equal(t, wantTraceID, r["trace_id"])
+			assert.Equal(t, wantSpanID, r["span_id"])
 		case "request handled":
 			requestLogged = true
 			assert.InDelta(t, http.StatusInternalServerError, r["status"], 0)
+			assert.Equal(t, wantTraceID, r["trace_id"])
+			assert.Equal(t, wantSpanID, r["span_id"])
 		}
 	}
 	assert.True(t, panicLogged)
 	assert.True(t, requestLogged)
+}
 
-	ended := env.spans.Ended()
-	require.Len(t, ended, 1)
-	assert.Equal(t, codes.Error, ended[0].Status().Code)
+func TestRecoverWithoutTracingLogsPanic(t *testing.T) {
+	logs := &bytes.Buffer{}
+	log := telemetry.NewLogger(logs, slog.LevelDebug, "trip-service")
+
+	handler := middleware.Recover(log)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	}))
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/trips/1", http.NoBody))
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, "application/problem+json", rec.Header().Get("Content-Type"))
+	assert.Contains(t, rec.Body.String(), `"code":"internal_error"`)
+	assert.NotContains(t, rec.Body.String(), "boom")
+
+	records := logRecords(t, logs)
+	require.Len(t, records, 1)
+	assert.Equal(t, "panic recovered", records[0]["msg"])
+	assert.Equal(t, "boom", records[0]["panic"])
+	assert.NotEmpty(t, records[0]["stack"])
+	assert.NotContains(t, records[0], "trace_id")
+	assert.NotContains(t, records[0], "span_id")
 }
 
 func TestMetricsUseRouteTemplate(t *testing.T) {

@@ -42,7 +42,7 @@
 ## Требования
 
 - Go (версия указана в `go.mod`)
-- Docker: нужен `tripgoctl` и тестам (`testcontainers` поднимает PostgreSQL)
+- Docker: нужен `tripgoctl` и интеграционным тестам (`testcontainers` поднимает PostgreSQL)
 - `tripgoctl`: PostgreSQL, коллектор OpenTelemetry, Jaeger, Prometheus, Grafana
 - `make`, `golangci-lint` v2
 - `curl`, `jq`, `psql` для ручной проверки (по желанию)
@@ -75,20 +75,20 @@ tripgoctl environment stop
 | `make migrate` / `make migrate-down` | накатывает / откатывает все миграции |
 | `make generate` | вся кодогенерация: `api/api.gen.go` из OpenAPI и моки `mocks_test.go` (`go generate`) |
 | `make lint` | `golangci-lint run ./...` с конфигом `.golangci.yml` |
-| `make test` | все тесты: unit и интеграционные, с `-race`; в конце печатает общее покрытие и покрытие `domain` + `usecase` |
-| `make test-integration` | только интеграционные тесты репозитория |
+| `make test` | unit-тесты с `-race` (без Docker); в конце печатает общее покрытие и покрытие `domain` + `usecase` |
+| `make test-integration` | интеграционные тесты репозитория (нужен Docker) |
 
 ## Тесты
 
-`make test` запускает всё: `go test -race -tags integration ./...`. Для этого
-нужен запущенный Docker, `tripgoctl` не нужен: интеграционные тесты сами
-поднимают PostgreSQL 16 в контейнере (`testcontainers-go`) и накатывают на него
-миграции из `migrations/`. Первый запуск скачивает образ `postgres:16-alpine`.
+`make test` запускает только unit-тесты (`go test -race -coverprofile=coverage.out ./...`)
+без Docker и PostgreSQL, а в конце печатает общее покрытие и покрытие `domain` + `usecase`.
 
 Интеграционные тесты помечены `//go:build integration` и лежат в
-`internal/repository/trip/*_integration_test.go`. Без тега (`go test ./...`)
-запускаются только unit-тесты, без Docker. `make test-integration` гоняет
-только интеграционные.
+`internal/repository/trip/*_integration_test.go`. Их запускает `make test-integration`
+(`go test -race -tags integration ./internal/repository/...`). Для этого нужен
+запущенный Docker, `tripgoctl` не нужен: интеграционные тесты сами поднимают
+PostgreSQL 16 в контейнере (`testcontainers-go`) и накатывают на него миграции из
+`migrations/`. Первый запуск скачивает образ `postgres:16-alpine`.
 
 Каждый интеграционный тест создаёт свои данные с новыми UUID и удаляет их в
 `t.Cleanup`, поэтому тесты не зависят друг от друга и проходят при повторном
@@ -227,9 +227,7 @@ container ──► всё (единственное место сборки)  �
   бд, а по разделу 2 `conventions.md` каждая функция с I/O принимает `ctx`;
 - добавлен пакет `internal/http/response`: запись JSON и перевод поездки в
   `api.Trip` общие для трёх ручек, поэтому у `get` и `finish` нет своих
-  `convert.go`;
-- `make test` запускает и интеграционные тесты: по разделу 6 `conventions.md`
-  `make test` запускает всё.
+  `convert.go`.
 
 ## Observability
 

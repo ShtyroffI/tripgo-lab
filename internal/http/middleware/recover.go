@@ -1,11 +1,14 @@
 package middleware
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ShtyroffI/tripgo-lab/internal/http/domainerror"
 	"github.com/ShtyroffI/tripgo-lab/internal/http/response"
@@ -20,6 +23,9 @@ var errPanic = errors.New("panic in handler")
 func Recover(log *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			holder := &spanContextHolder{}
+			r = r.WithContext(context.WithValue(r.Context(), spanContextKey{}, holder))
+
 			defer func() {
 				p := recover()
 				if p == nil {
@@ -31,7 +37,12 @@ func Recover(log *slog.Logger) func(http.Handler) http.Handler {
 					panic(p)
 				}
 
-				log.ErrorContext(r.Context(), "panic recovered",
+				logCtx := r.Context()
+				if holder.sc.IsValid() {
+					logCtx = trace.ContextWithSpanContext(logCtx, holder.sc)
+				}
+
+				log.ErrorContext(logCtx, "panic recovered",
 					"panic", fmt.Sprint(p),
 					"stack", string(debug.Stack()),
 					"method", r.Method,

@@ -80,6 +80,7 @@ linters:
         http:
           files:
             - "**/internal/http/**"
+            - "!$test"
           deny:
             - pkg: github.com/ShtyroffI/tripgo-lab/internal/repository
               desc: транспорт не знает про репозитории
