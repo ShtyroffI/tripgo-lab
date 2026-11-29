@@ -16,7 +16,7 @@ generate:
 		-generate types,chi-server \
 		-package api \
 		-o api/api.gen.go \
-		-include-tags Trips,Service \
+		-include-tags Trips,Positions,Service \
 		contracts/openapi/trip-service.openapi.yaml
 	go generate ./...
 

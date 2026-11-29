@@ -21,6 +21,14 @@ type (
 		FinishTrip(w http.ResponseWriter, r *http.Request, tripID api.TripId)
 	}
 
+	addPositionHandler interface {
+		CreateTripPosition(w http.ResponseWriter, r *http.Request, tripID api.TripId)
+	}
+
+	listPositionsHandler interface {
+		ListTripPositions(w http.ResponseWriter, r *http.Request, tripID api.TripId)
+	}
+
 	serviceHandler interface {
 		Health(w http.ResponseWriter, r *http.Request)
 		Ready(w http.ResponseWriter, r *http.Request)

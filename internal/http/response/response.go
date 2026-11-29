@@ -45,6 +45,26 @@ func Trip(t trip.Trip) api.Trip {
 	}
 }
 
+// Position переводит доменную координату в тип контракта. Время всегда в UTC
+func Position(p trip.Position) api.TripPosition {
+	return api.TripPosition{
+		Id:          p.ID,
+		TripId:      p.TripID,
+		Coordinates: api.Coordinates{Latitude: p.Coordinates.Latitude, Longitude: p.Coordinates.Longitude},
+		RecordedAt:  p.RecordedAt.UTC(),
+	}
+}
+
+// Positions переводит список координат в ответ контракта.
+// Срез всегда не nil, чтобы пустой список сериализовался как []
+func Positions(ps []trip.Position) api.TripPositionsResponse {
+	items := make([]api.TripPosition, len(ps))
+	for i, p := range ps {
+		items[i] = Position(p)
+	}
+	return api.TripPositionsResponse{Positions: items}
+}
+
 func toUTC(t *time.Time) *time.Time {
 	if t == nil {
 		return nil

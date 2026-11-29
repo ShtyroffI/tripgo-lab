@@ -23,10 +23,12 @@ const (
 
 // Handlers: ручки, из которых собирается API
 type Handlers struct {
-	Create  createHandler
-	Get     getHandler
-	Finish  finishHandler
-	Service serviceHandler
+	Create        createHandler
+	Get           getHandler
+	Finish        finishHandler
+	AddPosition   addPositionHandler
+	ListPositions listPositionsHandler
+	Service       serviceHandler
 }
 
 // routes собирает ручки из разных пакетов в один api.ServerInterface
@@ -46,6 +48,14 @@ func (rt routes) GetTrip(w http.ResponseWriter, r *http.Request, tripID api.Trip
 
 func (rt routes) FinishTrip(w http.ResponseWriter, r *http.Request, tripID api.TripId) {
 	rt.Finish.FinishTrip(w, r, tripID)
+}
+
+func (rt routes) CreateTripPosition(w http.ResponseWriter, r *http.Request, tripID api.TripId) {
+	rt.AddPosition.CreateTripPosition(w, r, tripID)
+}
+
+func (rt routes) ListTripPositions(w http.ResponseWriter, r *http.Request, tripID api.TripId) {
+	rt.ListPositions.ListTripPositions(w, r, tripID)
 }
 
 func (rt routes) Health(w http.ResponseWriter, r *http.Request) {

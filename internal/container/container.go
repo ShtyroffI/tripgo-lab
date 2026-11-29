@@ -17,16 +17,20 @@ import (
 	"github.com/ShtyroffI/tripgo-lab/internal/http/middleware"
 	"github.com/ShtyroffI/tripgo-lab/internal/http/server"
 	"github.com/ShtyroffI/tripgo-lab/internal/http/service"
+	httpaddpos "github.com/ShtyroffI/tripgo-lab/internal/http/trip/addposition"
 	httpcreate "github.com/ShtyroffI/tripgo-lab/internal/http/trip/create"
 	httpfinish "github.com/ShtyroffI/tripgo-lab/internal/http/trip/finish"
 	httpget "github.com/ShtyroffI/tripgo-lab/internal/http/trip/get"
+	httplistpos "github.com/ShtyroffI/tripgo-lab/internal/http/trip/listpositions"
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/postgres"
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/postgres/transaction"
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/telemetry"
 	triprepo "github.com/ShtyroffI/tripgo-lab/internal/repository/trip"
+	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/addposition"
 	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/create"
 	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/finish"
 	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/get"
+	"github.com/ShtyroffI/tripgo-lab/internal/usecase/trip/listpositions"
 )
 
 type Container struct {
@@ -92,6 +96,8 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 	createUC := create.New(trips, txManager, tripMetrics, log)
 	getUC := get.New(trips)
 	finishUC := finish.New(trips, txManager, tripMetrics, log)
+	addPosUC := addposition.New(trips, txManager, nil, tripMetrics, log)
+	listPosUC := listpositions.New(trips)
 
 	httpMetrics, err := middleware.Metrics(tel.MeterProvider)
 	if err != nil {
@@ -99,10 +105,12 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 	}
 
 	return server.New(cfg.HTTPAddr, server.Handlers{
-		Create:  httpcreate.New(createUC, log),
-		Get:     httpget.New(getUC, log),
-		Finish:  httpfinish.New(finishUC, log),
-		Service: service.New(pool, cfg.DatabaseQueryTimeout),
+		Create:        httpcreate.New(createUC, log),
+		Get:           httpget.New(getUC, log),
+		Finish:        httpfinish.New(finishUC, log),
+		AddPosition:   httpaddpos.New(addPosUC, log),
+		ListPositions: httplistpos.New(listPosUC, log),
+		Service:       service.New(pool, cfg.DatabaseQueryTimeout),
 	}, log,
 		// Порядок фиксирован заданием: Recover → Tracing → Logging → Metrics
 		middleware.Recover(log),
