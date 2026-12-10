@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/ShtyroffI/tripgo-lab/internal/config"
+	"github.com/ShtyroffI/tripgo-lab/internal/consumer/tripcommands"
 	"github.com/ShtyroffI/tripgo-lab/internal/events/tripevents"
 	"github.com/ShtyroffI/tripgo-lab/internal/gateway/push"
 	"github.com/ShtyroffI/tripgo-lab/internal/grpc/interceptor"
@@ -61,6 +62,7 @@ type Container struct {
 	positions  *positions.Pool
 	pushClient *push.Client
 	producer   *kafka.Producer
+	consumer   *kafka.Consumer
 }
 
 // New собирает сервис. ctx нужен для подключения к бд при старте
@@ -111,8 +113,16 @@ func build(ctx context.Context, cfg config.Config, log *slog.Logger, tel *teleme
 		return nil, err
 	}
 
-	srv, grpcSrv, posPool, pushClient, err := buildServer(cfg, log, tel, pool, producer)
+	srv, grpcSrv, posPool, pushClient, createUC, err := buildServer(cfg, log, tel, pool, producer)
 	if err != nil {
+		producer.Close()
+		pool.Close()
+		return nil, err
+	}
+
+	consumer, err := buildConsumer(cfg, log, tel, createUC, producer)
+	if err != nil {
+		_ = pushClient.Close()
 		producer.Close()
 		pool.Close()
 		return nil, err
@@ -127,26 +137,58 @@ func build(ctx context.Context, cfg config.Config, log *slog.Logger, tel *teleme
 		positions:  posPool,
 		pushClient: pushClient,
 		producer:   producer,
+		consumer:   consumer,
 	}, nil
 }
 
-func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, pool *pgxpool.Pool, producer *kafka.Producer) (*http.Server, *grpcserver.Server, *positions.Pool, *push.Client, error) {
+// buildConsumer собирает consumer команд: обработчик поверх usecase create,
+// DLQ через общий producer, метрики consumed и lag
+func buildConsumer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, createUC *create.Usecase, producer *kafka.Producer) (*kafka.Consumer, error) {
+	cmdMetrics, err := telemetry.NewCommandMetrics(tel.MeterProvider)
+	if err != nil {
+		return nil, err
+	}
+
+	consumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers:        cfg.BrokerBrokers,
+		Group:          cfg.ConsumerGroup,
+		Topic:          cfg.TripCommandsTopic,
+		DLQTopic:       cfg.TripCommandsDLQTopic,
+		Handler:        tripcommands.New(createUC, log),
+		DLQ:            producer,
+		Metrics:        cmdMetrics,
+		Log:            log,
+		TracerProvider: tel.TracerProvider,
+		Propagator:     tel.Propagator,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := telemetry.RegisterConsumerLag(tel.MeterProvider, consumer); err != nil {
+		_ = consumer.Stop(context.Background()) // цикл не запускали, только закрываем клиент
+		return nil, err
+	}
+	return consumer, nil
+}
+
+func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, pool *pgxpool.Pool, producer *kafka.Producer) (*http.Server, *grpcserver.Server, *positions.Pool, *push.Client, *create.Usecase, error) {
 	txManager := transaction.New(pool)
 	trips := triprepo.New(txManager, cfg.DatabaseQueryTimeout)
 
 	tripMetrics, err := telemetry.NewTripMetrics(tel.MeterProvider, trips)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 
 	posMetrics, err := telemetry.NewPositionMetrics(tel.MeterProvider)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 
 	eventMetrics, err := telemetry.NewEventMetrics(tel.MeterProvider)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	events := tripevents.NewPublisher(producer, eventMetrics, cfg.TripEventsTopic)
 
@@ -158,7 +200,7 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 		Propagator:     tel.Propagator,
 	})
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 
 	posPool := positions.New(trips, pushClient, posMetrics, log, positions.Config{
@@ -179,7 +221,7 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 	httpMetrics, err := middleware.Metrics(tel.MeterProvider)
 	if err != nil {
 		_ = pushClient.Close()
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 
 	srv := server.New(cfg.HTTPAddr, server.Handlers{
@@ -202,10 +244,10 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 	})
 	if err != nil {
 		_ = pushClient.Close()
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 
-	return srv, grpcSrv, posPool, pushClient, nil
+	return srv, grpcSrv, posPool, pushClient, createUC, nil
 }
 
 // grpcUseCases: те же экземпляры usecase, что и у HTTP
@@ -242,13 +284,17 @@ func buildGRPCServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemet
 	), nil
 }
 
-// Start запускает фоновый сканер устаревших координат и пул воркеров
+// Start запускает фоновый сканер устаревших координат, пул воркеров и
+// consumer команд
 func (c *Container) Start(ctx context.Context) {
 	c.positions.Start(ctx)
+	c.consumer.Start(ctx)
 }
 
 // Close освобождает ресурсы после остановки HTTP и gRPC-серверов:
-// сначала останавливает сканер и воркеров, затем закрывает producer (дописывает
+// сначала останавливает consumer (он дорабатывает текущую запись, коммитит
+// оффсеты и покидает группу; ему ещё нужны пул бд для usecase и producer для
+// DLQ, поэтому первым), затем сканер и воркеров, затем закрывает producer (дописывает
 // буфер, пока запросы уже не приходят; публикации синхронные, поэтому
 // ничего не теряется), затем дописывает телеметрию, чтобы в неё попали
 // спаны и метрики последних публикаций
@@ -256,6 +302,9 @@ func (c *Container) Start(ctx context.Context) {
 // Телеметрия не критичная зависимость: если коллектор недоступен,
 // остаток данных теряется, это Warn, а не ошибка остановки
 func (c *Container) Close(ctx context.Context) {
+	if err := c.consumer.Stop(ctx); err != nil {
+		c.Log.Warn("command consumer shutdown timed out", "error", err)
+	}
 	if err := c.positions.Stop(ctx); err != nil {
 		c.Log.Warn("position worker pool shutdown timed out", "error", err)
 	}

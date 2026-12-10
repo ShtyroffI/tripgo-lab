@@ -524,6 +524,105 @@ Jaeger в одном трейсе с `POST /api/v1/trips/{tripId}/finish`.
 после коммита. `ErrDuplicateCommand` видит только consumer, HTTP и gRPC его
 не получают. HTTP- и gRPC-поведение `Create` не менялось.
 
+## Consumer команд и DLQ
+
+Сервис читает `trip.commands.v1` (`TRIP_COMMANDS_TOPIC`) в группе `trip-service`
+(`CONSUMER_GROUP`) и создаёт поездки идемпотентно (см. раздел про inbox выше).
+Формат команды задаёт `contracts/events/README.md`.
+
+Раскладка по слоям:
+
+- `internal/consumer/tripcommands`: обработчик одного сообщения. Разбирает
+  JSON (неизвестные поля игнорируются), проверяет обязательные поля и UUID,
+  вызывает `CreateFromCommand` и возвращает `Result` (`ok`,
+  `duplicate` или `dlq` с причиной). Про брокер не знает.
+- `internal/infra/kafka/consumer.go`: цикл на `kgo.Client` с `ConsumerGroup`,
+  `DisableAutoCommit()` и `BlockRebalanceOnPoll()`. Спан `consume` (kind
+  `CONSUMER`) продолжает трейс из заголовка `traceparent`, то есть `publish` →
+  `consume` → запросы в бд лежат в одном трейсе.
+- `internal/container`: собирает обработчик и consumer, запускает его в
+  `Start`, останавливает первым в `Close`.
+
+**Цикл.** `PollFetches` → на каждую партицию своя горутина (не больше 8
+одновременно, `errgroup.SetLimit`), внутри партиции записи строго по порядку
+→ ждём все горутины → `CommitRecords` по последней полностью обработанной
+записи каждой партиции → `AllowRebalance`. Пока пачка в работе,
+`BlockRebalanceOnPoll` не даёт отобрать партицию. Коммит идёт синхронно и
+после обработки, поэтому оффсет никогда не уходит за необработанную запись.
+Ключ `driver_id` держит команды одного водителя в одной партиции, а значит и в
+одном порядке.
+
+**Гарантия.** At-least-once: между обработкой и коммитом может случиться
+ребалансировка или рестарт, запись придёт второй раз. Вместе с таблицей
+`processed_commands` (идемпотентность в одной транзакции с созданием поездки)
+получается effectively-once: поездка создаётся один раз.
+
+**Что делаем с исходом.** Ретраев в этой работе нет (п. 5.4 и 5.7 задания):
+любая необработанная команда уезжает в DLQ, оффсет коммитится.
+
+| Исход | Когда | Что делаем | `tripgo.commands.consumed` |
+|---|---|---|---|
+| `ok` | поездка создана | коммит | `result=ok` |
+| `duplicate` | `command_id` уже есть в `processed_commands` | коммит, лог `Info` | `result=duplicate` |
+| `dlq`, `invalid_json` | тело не JSON, лишние данные после объекта, неверный тип поля | DLQ, коммит, лог `Error` | `result=dlq` |
+| `dlq`, `invalid_payload` | нет `command_id`, `user_id`, `driver_id`, `start_point`, `end_point`, `price` или координаты, битый UUID, `issued_at` не RFC 3339 | DLQ, коммит | `result=dlq` |
+| `dlq`, `validation_error` | домен отверг данные (диапазон координат, цена и т. д.), та же валидация, что у `POST /api/v1/trips` | DLQ, коммит | `result=dlq` |
+| `dlq`, `driver_busy` | новый `command_id`, но у водителя уже есть активная поездка | DLQ, коммит | `result=dlq` |
+| `dlq`, `processing_error` | любая другая ошибка usecase (бд недоступна, таймаут, обрыв транзакции) и паника обработчика | DLQ, коммит | `result=dlq` |
+
+**Почему DLQ, а не бесконечный ретрай.** Сообщение, которое не получается
+обработать, нельзя оставлять в партиции и пробовать снова и снова: оффсет не
+двинется, и вся партиция встанет, а вместе с ней все команды за ним (ядовитое
+сообщение, poison message). DLQ убирает такую запись с дороги, партиция
+продолжает работать, а сообщение сохраняется для разбора.
+
+Цена упрощения: команда, которая не прошла из-за моргнувшей бд, тоже уедет в
+DLQ, хотя со второй попытки прошла бы. Что делать с DLQ дальше: смотреть
+сообщения по `dlq.reason` и `dlq.error`, исправлять причину (данные или код) и
+класть команду обратно в `trip.commands.v1` (с тем же `command_id` повтор
+безопасен, его отсекает inbox). В проде перед DLQ делают ретраи с backoff,
+отдельный retry-топик для временных сбоев и автоматический реплей; это
+задел на лабораторную работу 5.
+
+**DLQ.** Топик `trip.commands.v1.dlq` (`TRIP_COMMANDS_DLQ_TOPIC`). Сообщение
+уезжает как есть (ключ, тело и исходные заголовки), плюс заголовки:
+
+| Заголовок | Значение |
+|---|---|
+| `dlq.reason` | `invalid_json`, `invalid_payload`, `validation_error` или `driver_busy` |
+| `dlq.error` | текст ошибки (до 1 КБ) |
+| `dlq.original_topic` | исходный топик |
+| `dlq.original_partition` | партиция |
+| `dlq.original_offset` | оффсет |
+| `dlq.occurred_at` | время отправки в DLQ, RFC 3339 UTC |
+
+Отправка синхронная (`Producer.Publish`, `acks=all`), логируется уровнем
+`Error`, коммит только после подтверждения брокера. **Если DLQ недоступен**,
+запись не коммитится: партиция стоит, отправка повторяется с той же
+экспоненциальной паузой (0,5 с, потолок 10 с), пока брокер не ответит (обработчик второй раз не
+вызывается), это не повтор обработки сообщения, а ожидание брокера. Сообщение,
+которое нигде не сохранено, пропускать нельзя.
+
+**Остановка.** Контекст опроса отменяется, цикл дорабатывает текущую запись
+(ожидание доступности DLQ прерывается), коммитит то, что обработано, и только потом
+`Close()` клиента: он покидает группу. Порядок в `Container.Close`: consumer →
+сканер и воркеры → producer → телеметрия → gRPC-клиент Push → пул бд. Consumer
+первым, потому что ему нужны пул бд (usecase) и producer (DLQ), а HTTP и gRPC
+к этому моменту уже остановлены. Если `SHUTDOWN_TIMEOUT` истёк раньше, клиент
+закрывается принудительно, необработанные записи придут снова.
+
+**Метрики.** `tripgo.commands.consumed{result}` считает исход после того, как
+он доведён до конца (для `dlq` после подтверждения DLQ).
+`tripgo.consumer.lag` снимается при сборе метрик через `kadm.Client.Lag`:
+сумма отставания группы по топику команд, таймаут запроса 3 с.
+
+**Как отправить команду.** Redpanda Console (URL в `tripgoctl connect`) →
+Topics → `trip.commands.v1` → Actions → Publish message: ключ `driver_id`,
+значение JSON из `contracts/events/README.md` с новым `command_id`. Три
+сценария: валидная команда создаёт поездку; та же команда ещё раз ничего не
+создаёт (`result=duplicate`); битое сообщение (например `{broken`) появляется в
+`trip.commands.v1.dlq` с заголовками `dlq.*` и не блокирует партицию.
+
 ## Observability
 
 Сервис отдаёт метрики и трейсы по OTLP в коллектор из окружения `tripgoctl`,
@@ -577,6 +676,8 @@ Prometheus, ни Jaeger, только OpenTelemetry. Ссылки на инте�
 | `tripgo.positions.saved` | counter | — |
 | `messaging.publish.duration` | histogram, с | `messaging.destination.name` |
 | `tripgo.events.published` | counter | `event_type`, `result` (`ok`, `error`); `error` значит, что событие потеряно |
+| `tripgo.commands.consumed` | counter | `result` (`ok`, `duplicate`, `dlq`) |
+| `tripgo.consumer.lag` | gauge | — |
 | `tripgo.stale_checks` | counter | `result` (`queued`, `duplicate`, `dropped`) |
 | `tripgo.position_requests.queue.size` | gauge | — |
 | `tripgo.position_requests.workers.active` | gauge | — |
