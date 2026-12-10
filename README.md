@@ -452,6 +452,7 @@ curl -sS -i localhost:8080/ready
 | Переменная | Что задаёт |
 |---|---|
 | `HTTP_ADDR` | адрес HTTP-сервера, например `:8080` |
+| `GRPC_ADDR` | адрес gRPC-сервера, например `:9091` |
 | `LOG_LEVEL` | уровень логов: `debug`, `info`, `warn`, `error` |
 | `SHUTDOWN_TIMEOUT` | общий бюджет на остановку: текущие запросы, отправка телеметрии |
 | `DATABASE_URL` | строка подключения к PostgreSQL |
@@ -468,6 +469,12 @@ curl -sS -i localhost:8080/ready
 | `POSITION_WORKERS`, `POSITION_QUEUE_SIZE` | число воркеров и размер очереди опроса |
 | `PUSH_HTTP_URL`, `PUSH_REQUEST_TIMEOUT` | адрес Push Service и таймаут одного запроса (см. «Опрос устаревших поездок») |
 | `PUSH_ADMIN_URL` | админ-URL мок-сервера Push Service в `.env` (сервис не читает) |
+| `PUSH_GRPC_ADDR` | адрес gRPC Push Service, `host:port` |
+| `BROKER_BROKERS` | адреса брокеров через запятую, например `localhost:24092`; пробелы вокруг адресов обрезаются, пустой элемент списка ошибка |
+| `TRIP_EVENTS_TOPIC` | топик событий поездок, `trip.events.v1` |
+| `TRIP_COMMANDS_TOPIC` | топик команд, `trip.commands.v1` |
+| `TRIP_COMMANDS_DLQ_TOPIC` | топик необработанных команд (DLQ), `trip.commands.v1.dlq` |
+| `CONSUMER_GROUP` | группа потребителей команд, `trip-service` |
 
 `OTEL_*` — стандартные переменные OpenTelemetry: адрес, атрибуты и сэмплер
 SDK читает из окружения сам, сервис только проверяет, что они заданы.

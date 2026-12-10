@@ -60,6 +60,15 @@ linters:
             # Дополнено по таблице п. 4.2 лабораторной работы 2
             - pkg: github.com/ShtyroffI/tripgo-lab/api
               desc: домен не знает про HTTP-контракт
+            # Дополнено по лабораторной работе 4: gRPC и брокер живут только в транспорте
+            - pkg: google.golang.org/grpc
+              desc: домен не знает про gRPC
+            - pkg: google.golang.org/protobuf
+              desc: домен не знает про protobuf
+            - pkg: github.com/ShtyroffI/tripgo-lab/internal/generated
+              desc: домен не знает про сгенерированный gRPC-контракт
+            - pkg: github.com/twmb/franz-go
+              desc: домен не знает про брокер
         usecase:
           files:
             - "**/internal/usecase/**"
@@ -75,6 +84,15 @@ linters:
             # Дополнено по таблице п. 4.2 лабораторной работы 2
             - pkg: github.com/ShtyroffI/tripgo-lab/api
               desc: usecase не знает про HTTP-контракт
+            # Дополнено по лабораторной работе 4
+            - pkg: google.golang.org/grpc
+              desc: usecase не знает про gRPC
+            - pkg: google.golang.org/protobuf
+              desc: usecase не знает про protobuf
+            - pkg: github.com/ShtyroffI/tripgo-lab/internal/generated
+              desc: usecase не знает про сгенерированный gRPC-контракт
+            - pkg: github.com/twmb/franz-go
+              desc: usecase не знает про брокер
         # Дополнено по таблице п. 4.2 лабораторной работы 2: транспорт ходит
         # только в usecase, про хранилище и инфраструктуру не знает
         http:
@@ -86,6 +104,34 @@ linters:
               desc: транспорт не знает про репозитории
             - pkg: github.com/ShtyroffI/tripgo-lab/internal/infra
               desc: транспорт не знает про инфраструктуру
+            # HTTP-слой не использует типы gRPC
+            - pkg: github.com/ShtyroffI/tripgo-lab/internal/generated
+              desc: HTTP-слой не знает про gRPC-контракт
+        # Дополнено по лабораторной работе 4: gRPC-транспорт, как и HTTP, ходит
+        # только в usecase
+        grpc:
+          files:
+            - "**/internal/grpc/**"
+            - "!$test"
+          deny:
+            - pkg: github.com/ShtyroffI/tripgo-lab/internal/repository
+              desc: транспорт не знает про репозитории
+            - pkg: github.com/ShtyroffI/tripgo-lab/internal/infra
+              desc: транспорт не знает про инфраструктуру
+        # Consumer команд: транспорт на брокере, ходит только в usecase
+        consumer:
+          files:
+            - "**/internal/consumer/**"
+            - "!$test"
+          deny:
+            - pkg: github.com/ShtyroffI/tripgo-lab/internal/repository
+              desc: consumer не знает про репозитории
+            - pkg: github.com/ShtyroffI/tripgo-lab/internal/infra
+              desc: consumer не знает про инфраструктуру
+            - pkg: google.golang.org/grpc
+              desc: consumer не знает про gRPC
+            - pkg: github.com/ShtyroffI/tripgo-lab/internal/generated
+              desc: consumer не знает про сгенерированный gRPC-контракт
 
     # Запрещает обращения через идентификатор с подчёркиванием, поэтому пакеты
     # называем без snake_case: internal/adapter/http, а не internal/adapter/http_server.

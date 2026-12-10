@@ -8,11 +8,13 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 type Config struct {
 	HTTPAddr        string
+	GRPCAddr        string
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
 
@@ -38,6 +40,14 @@ type Config struct {
 
 	PushHTTPURL        string
 	PushRequestTimeout time.Duration
+	PushGRPCAddr       string
+
+	// Брокер сообщений: адреса, топики событий и команд, группа потребителей
+	BrokerBrokers        []string
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
 
 	// ServiceVersion не из окружения: версию сборки проставляет main
 	// (go build -ldflags "-X main.version=...")
@@ -75,6 +85,27 @@ func (l *loader) logLevel(name string) slog.Level {
 		l.errs = append(l.errs, fmt.Errorf("%s: ожидается debug, info, warn или error, задано %q", name, v))
 	}
 	return lvl
+}
+
+// stringList разбирает список через запятую: пробелы вокруг элементов
+// обрезаем, пустой элемент ("a,,b") и пустой список считаем ошибкой
+func (l *loader) stringList(name string) []string {
+	v := os.Getenv(name)
+	if v == "" {
+		l.errs = append(l.errs, fmt.Errorf("%s: переменная не задана", name))
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	items := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			l.errs = append(l.errs, fmt.Errorf("%s: пустой элемент в списке (%q)", name, v))
+			return nil
+		}
+		items = append(items, p)
+	}
+	return items
 }
 
 func (l *loader) duration(name string) time.Duration {
@@ -124,6 +155,7 @@ func Load() (Config, error) {
 
 	cfg := Config{
 		HTTPAddr:        l.string("HTTP_ADDR"),
+		GRPCAddr:        l.string("GRPC_ADDR"),
 		LogLevel:        l.logLevel("LOG_LEVEL"),
 		ShutdownTimeout: l.duration("SHUTDOWN_TIMEOUT"),
 
@@ -147,6 +179,13 @@ func Load() (Config, error) {
 
 		PushHTTPURL:        l.string("PUSH_HTTP_URL"),
 		PushRequestTimeout: l.duration("PUSH_REQUEST_TIMEOUT"),
+		PushGRPCAddr:       l.string("PUSH_GRPC_ADDR"),
+
+		BrokerBrokers:        l.stringList("BROKER_BROKERS"),
+		TripEventsTopic:      l.string("TRIP_EVENTS_TOPIC"),
+		TripCommandsTopic:    l.string("TRIP_COMMANDS_TOPIC"),
+		TripCommandsDLQTopic: l.string("TRIP_COMMANDS_DLQ_TOPIC"),
+		ConsumerGroup:        l.string("CONSUMER_GROUP"),
 	}
 
 	// Смысл проверяем, только если всё разобралось, иначе нули от ошибок
