@@ -16,8 +16,9 @@ const (
 	envPositionStaleAfter    = "POSITION_STALE_AFTER"
 	envPositionWorkers       = "POSITION_WORKERS"
 	envPositionQueueSize     = "POSITION_QUEUE_SIZE"
-	envPushHTTPURL           = "PUSH_HTTP_URL"
+	envPushGRPCAddr          = "PUSH_GRPC_ADDR"
 	envPushRequestTimeout    = "PUSH_REQUEST_TIMEOUT"
+	envBrokerBrokers         = "BROKER_BROKERS"
 )
 
 func setValidEnv(t *testing.T) {
@@ -46,8 +47,16 @@ func setValidEnv(t *testing.T) {
 		envPositionWorkers:       "4",
 		envPositionQueueSize:     "100",
 
-		envPushHTTPURL:        "http://localhost:8090",
 		envPushRequestTimeout: "1s",
+
+		"GRPC_ADDR":     ":9091",
+		envPushGRPCAddr: "localhost:24905",
+
+		envBrokerBrokers:          "localhost:24092",
+		"TRIP_EVENTS_TOPIC":       "trip.events.v1",
+		"TRIP_COMMANDS_TOPIC":     "trip.commands.v1",
+		"TRIP_COMMANDS_DLQ_TOPIC": "trip.commands.v1.dlq",
+		"CONSUMER_GROUP":          "trip-service",
 	}
 
 	for k, v := range envs {
@@ -79,16 +88,23 @@ func TestLoadValid(t *testing.T) {
 	assert.Equal(t, 4, cfg.PositionWorkers)
 	assert.Equal(t, 100, cfg.PositionQueueSize)
 
-	assert.Equal(t, "http://localhost:8090", cfg.PushHTTPURL)
 	assert.Equal(t, time.Second, cfg.PushRequestTimeout)
 
-	t.Run("https push url", func(t *testing.T) {
-		setValidEnv(t)
-		t.Setenv(envPushHTTPURL, "https://push.example.com")
+	assert.Equal(t, ":9091", cfg.GRPCAddr)
+	assert.Equal(t, "localhost:24905", cfg.PushGRPCAddr)
+	assert.Equal(t, []string{"localhost:24092"}, cfg.BrokerBrokers)
+	assert.Equal(t, "trip.events.v1", cfg.TripEventsTopic)
+	assert.Equal(t, "trip.commands.v1", cfg.TripCommandsTopic)
+	assert.Equal(t, "trip.commands.v1.dlq", cfg.TripCommandsDLQTopic)
+	assert.Equal(t, "trip-service", cfg.ConsumerGroup)
 
-		httpsCfg, err := config.Load()
+	t.Run("broker list with spaces", func(t *testing.T) {
+		setValidEnv(t)
+		t.Setenv(envBrokerBrokers, " a:1 , b:2,c:3 ")
+
+		listCfg, err := config.Load()
 		require.NoError(t, err)
-		assert.Equal(t, "https://push.example.com", httpsCfg.PushHTTPURL)
+		assert.Equal(t, []string{"a:1", "b:2", "c:3"}, listCfg.BrokerBrokers)
 	})
 }
 
@@ -110,11 +126,37 @@ func TestLoadInvalidPositionAndPush(t *testing.T) {
 		{name: "negative queue size", envKey: envPositionQueueSize, envVal: "-10"},
 		{name: "zero push timeout", envKey: envPushRequestTimeout, envVal: "0s"},
 		{name: "negative push timeout", envKey: envPushRequestTimeout, envVal: "-100ms"},
-		{name: "invalid push url", envKey: envPushHTTPURL, envVal: "not-a-url"},
-		{name: "relative push url", envKey: envPushHTTPURL, envVal: "/push"},
-		{name: "unsupported push url scheme", envKey: envPushHTTPURL, envVal: "ftp://localhost:8090"},
-		{name: "push url without host", envKey: envPushHTTPURL, envVal: "http://"},
-		{name: "missing push url", envKey: envPushHTTPURL, envVal: ""},
+		{name: "missing push grpc addr", envKey: envPushGRPCAddr, envVal: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv(tt.envKey, tt.envVal)
+
+			_, err := config.Load()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.envKey)
+		})
+	}
+}
+
+func TestLoadInvalidGRPCAndBroker(t *testing.T) {
+	tests := []struct {
+		name   string
+		envKey string
+		envVal string
+	}{
+		{name: "missing grpc addr", envKey: "GRPC_ADDR", envVal: ""},
+		{name: "missing push grpc addr", envKey: "PUSH_GRPC_ADDR", envVal: ""},
+		{name: "missing brokers", envKey: envBrokerBrokers, envVal: ""},
+		{name: "empty broker item", envKey: envBrokerBrokers, envVal: "a:1,,b:2"},
+		{name: "blank broker item", envKey: envBrokerBrokers, envVal: "a:1, ,b:2"},
+		{name: "trailing comma in brokers", envKey: envBrokerBrokers, envVal: "a:1,"},
+		{name: "missing events topic", envKey: "TRIP_EVENTS_TOPIC", envVal: ""},
+		{name: "missing commands topic", envKey: "TRIP_COMMANDS_TOPIC", envVal: ""},
+		{name: "missing commands dlq topic", envKey: "TRIP_COMMANDS_DLQ_TOPIC", envVal: ""},
+		{name: "missing consumer group", envKey: "CONSUMER_GROUP", envVal: ""},
 	}
 
 	for _, tt := range tests {

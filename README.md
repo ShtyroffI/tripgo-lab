@@ -4,6 +4,33 @@
 как поднять сервис и прогнать тесты, какие переменные окружения он читает, как
 устроен код, что сделано в каждой работе и какие приняты решения.
 
+## Лабораторная работа 4: gRPC и события
+
+Сервис отвечает по gRPC рядом с HTTP, ходит в Push Service по gRPC,
+публикует событие о завершении поездки в Kafka (Redpanda) и создаёт поездки
+по командам из Kafka.
+
+Сделано:
+
+- gRPC-контракт `contracts/proto/trip/v1/trip_service.proto`, код в
+  `internal/generated` через `make generate` (см. [gRPC-транспорт](#grpc-транспорт));
+- gRPC-сервер на тех же usecase: interceptor'ы Recover → Tracing → Logging →
+  Metrics, health, reflection, `GracefulStop` в общем shutdown; маппинг ошибок
+  в одном месте, `internal/grpc/grpcerror`;
+- push-гейтвей переведён с HTTP на gRPC без диффа в `internal/usecase` и
+  `internal/worker` (см. [Push Service по gRPC](#push-service-по-grpc));
+- producer `trip.completed` в `trip.events.v1` после коммита `finish`, где
+  событие может потеряться — в [Публикация событий](#публикация-событий-kafka);
+- inbox `processed_commands` и идемпотентный `CreateFromCommand`
+  (см. [Идемпотентное создание](#идемпотентное-создание-поездки-по-команде-inbox));
+- consumer `trip.commands.v1` с ручным коммитом оффсетов и DLQ
+  `trip.commands.v1.dlq` (см. [Consumer команд и DLQ](#consumer-команд-и-dlq));
+- метрики `rpc.server.duration`, `rpc.client.duration`,
+  `messaging.publish.duration`, `tripgo.events.published`,
+  `tripgo.commands.consumed`, `tripgo.consumer.lag`;
+- тесты: gomock и bufconn для gRPC, testcontainers с Redpanda и Postgres для
+  producer, consumer и сквозного сценария `internal/e2e`.
+
 ## Лабораторная работа 3: координаты и опрос устаревших поездок
 
 Сервис принимает координаты активных поездок, отдаёт маршрут и фоново
@@ -17,13 +44,12 @@
 - миграции `00003_add_trip_positions.sql` (колонка `last_position_at` и таблица
   `trip_positions`) и `00004_create_trips_stale_idx.sql` (частичный индекс
   `trips_active_stale_idx` через `CREATE INDEX CONCURRENTLY` без транзакции);
-- HTTP-клиент Push Service (`internal/gateway/push`) с изолированным
-  транспортом, `otelhttp`, таймаутом `PUSH_REQUEST_TIMEOUT` и одной попыткой без
-  ретраев;
+- клиент Push Service (`internal/gateway/push`): в ЛР3 был HTTP, в ЛР4
+  переведён на gRPC (см. «Push Service по gRPC»);
 - фоновый сканер и пул воркеров (`internal/worker/positions`) с буферизованной
   очередью, дедупликацией и отменой через `inFlight` с токеном поколения
   (подробности в разделе «Опрос устаревших поездок»);
-- телеметрия ЛР3: 6 новых метрик, клиентский спан `POST /api/v1/push`,
+- телеметрия ЛР3: 6 новых метрик, клиентский спан вызова Push Service,
   связь спанов `positions.scan` → `positions.request`;
 - unit-тесты на новые компоненты (включая `goleak` в `internal/worker/positions`)
   и интеграционные тесты репозитория (включая `EXPLAIN` для
@@ -72,10 +98,13 @@
 - Docker: нужен `tripgoctl` и интеграционным тестам (`testcontainers` поднимает PostgreSQL)
 - `tripgoctl`: PostgreSQL, коллектор OpenTelemetry, Jaeger, Prometheus, Grafana
 - `make`, `golangci-lint` v2
+- `protoc` для `make generate` (`brew install protobuf`)
 - `curl`, `jq`, `psql` для ручной проверки (по желанию)
 
 `oapi-codegen`, `goose` и `mockgen` ставить не нужно: это tool-зависимости из
-`go.mod`, они запускаются через `go tool`.
+`go.mod`, они запускаются через `go tool`. Так же подключены плагины
+`protoc-gen-go` и `protoc-gen-go-grpc`: `make generate` генерирует gRPC-код из
+`contracts/proto` в `internal/generated`, ставить плагины глобально не нужно.
 
 ## Как запустить
 
@@ -100,10 +129,10 @@ tripgoctl environment stop
 |---|---|
 | `make run` | запускает сервис |
 | `make migrate` / `make migrate-down` | накатывает / откатывает все миграции |
-| `make generate` | вся кодогенерация: `api/api.gen.go` из OpenAPI и моки `mocks_test.go` (`go generate`) |
+| `make generate` | вся кодогенерация: `api/api.gen.go` из OpenAPI, gRPC-код из proto в `internal/generated` (нужен `protoc`) и моки `mocks_test.go` (`go generate`) |
 | `make lint` | `golangci-lint run ./...` с конфигом `.golangci.yml` |
 | `make test` | unit-тесты с `-race` (без Docker); в конце печатает общее покрытие и покрытие `domain` + `usecase` |
-| `make test-integration` | интеграционные тесты репозитория (нужен Docker) |
+| `make test-integration` | интеграционные тесты: репозиторий (PostgreSQL), producer и consumer (Redpanda) и сквозной e2e «команда в Redpanda → поездка в PostgreSQL»; нужен Docker |
 
 ## Тесты
 
@@ -111,11 +140,14 @@ tripgoctl environment stop
 без Docker и PostgreSQL, а в конце печатает общее покрытие и покрытие `domain` + `usecase`.
 
 Интеграционные тесты помечены `//go:build integration` и лежат в
-`internal/repository/trip/*_integration_test.go`. Их запускает `make test-integration`
-(`go test -race -tags integration ./internal/repository/...`). Для этого нужен
-запущенный Docker, `tripgoctl` не нужен: интеграционные тесты сами поднимают
-PostgreSQL 16 в контейнере (`testcontainers-go`) и накатывают на него миграции из
-`migrations/`. Первый запуск скачивает образ `postgres:16-alpine`.
+`internal/repository/trip/*_integration_test.go`, `internal/infra/kafka/*_integration_test.go` и
+`internal/e2e/*_integration_test.go`.
+Их запускает `make test-integration`
+(`go test -race -tags integration ./internal/repository/... ./internal/infra/kafka/... ./internal/e2e/...`).
+Для этого нужен запущенный Docker, `tripgoctl` не нужен: интеграционные тесты сами поднимают
+PostgreSQL 16 и Redpanda в контейнерах (`testcontainers-go`) и накатывают на PostgreSQL
+миграции из `migrations/`. Первый запуск скачивает образы `postgres:16-alpine` и
+`docker.redpanda.com/redpandadata/redpanda:v25.2.4`.
 
 Каждый интеграционный тест создаёт свои данные с новыми UUID и удаляет их в
 `t.Cleanup`, поэтому тесты не зависят друг от друга и проходят при повторном
@@ -137,8 +169,19 @@ PostgreSQL 16 в контейнере (`testcontainers-go`) и накатыва�
 | координата на несуществующую/завершённую поездку | `usecase/trip/addposition`: `TestUsecase_Add_TripNotFound`, `TestUsecase_Add_TripCompleted`; `http/trip/addposition`: `TestHandler_CreateTripPosition_UsecaseErrors`, `TestHandler_CreateTripPosition_InvalidBody_400InvalidRequest` |
 | список координат поездки | `usecase/trip/listpositions`: `TestUsecase_List_Success`, `TestUsecase_List_TripNotFound`, `TestUsecase_List_RepositoryError`; `http/trip/listpositions`: `TestHandler_ListTripPositions_Empty`, `TestHandler_ListTripPositions_NonEmpty`, `TestHandler_ListTripPositions_Errors` |
 | выборка устаревших поездок и индекс | `TestFindStaleActiveFiltersAndOrdersByOldest`, `TestFindStaleActiveUsesIndex` |
-| клиент Push Service и конфиг ЛР3 | `gateway/push`: `TestRequestPosition_Accepted`, `TestRequestPosition_BadRequest`, `TestRequestPosition_TooManyRequestsWithRetryAfter`, `TestRequestPosition_ServiceUnavailableSingleAttempt`, `TestRequestPosition_TransportErrors`, `TestRequestPosition_TracingAndContextPropagation`, `TestClient_Close`; `config`: `TestLoadInvalidPositionAndPush` |
+| gRPC-клиент Push Service (`bufconn`) и конфиг | `gateway/push`: `TestRequestPosition_Success`, `TestRequestPosition_ErrorCodes` (`Unavailable`, `ResourceExhausted`, `InvalidArgument`), `TestRequestPosition_Timeout`, `TestRequestPosition_TracePropagation`, `TestRequestPosition_DurationMetric`, `TestClient_Close`; `config`: `TestLoadInvalidPositionAndPush` |
 | фоновый пул опроса, дедупликация, переполнение очереди, остановка и отсутствие утечек горутин (`goleak`) | `worker/positions`: `TestMain` (`goleak.VerifyTestMain`), `TestPool_Deduplication`, `TestPool_CancelBeforeWorkerReadsQueue`, `TestPool_CancelAndReenqueueDoesNotReviveOldJob`, `TestPool_QueueOverflowDropsWithoutBlockingScanner`, `TestPool_FixedWorkerPoolConcurrency`, `TestPool_GracefulShutdownDrainsQueue`, `TestPool_ForcedShutdownOnCancelledContext`, `TestPool_SpanLinkAndRootSpan`, `TestPool_DefaultRealTickerNoLeak` |
+
+Сквозной тест `internal/e2e` поднимает PostgreSQL и Redpanda и собирает настоящую
+цепочку: consumer, обработчик команд, usecase `CreateFromCommand`, менеджер
+транзакций, репозиторий. Сценарии: валидная команда создаёт активную поездку и
+запись в `processed_commands` (`TestE2E_ValidCommandCreatesTrip`); повтор того же
+`command_id` поездку не дублирует (`TestE2E_DuplicateCommandCreatesOneTrip`); битый
+JSON уезжает в DLQ с заголовками `dlq.*`, следующая команда обрабатывается
+(`TestE2E_BrokenJSONGoesToDLQAndNextCommandProcessed`); новая команда для занятого
+водителя уезжает в DLQ с причиной `driver_busy`
+(`TestE2E_NewCommandForBusyDriverGoesToDLQ`). Результат ждём опросом с дедлайном
+(`require.Eventually`), в конце проверяем закоммиченные оффсеты группы.
 
 Покрытие `internal/domain` и `internal/usecase`: 100%.
 
@@ -161,7 +204,7 @@ internal/
     domainerror/         ошибка → problem+json, одно место
     middleware/          Recover, Tracing, Logging, Metrics
     response/            запись JSON и перевод поездки/координат в тип контракта
-  gateway/push/          HTTP-клиент Push Service (POST /api/v1/push, otelhttp)
+  gateway/push/          gRPC-клиент Push Service (PushService/SendPush, otelgrpc)
   worker/positions/      фоновый сканер устаревших поездок и пул воркеров
   repository/trip/       SQL на squirrel + pgx
   infra/
@@ -234,20 +277,92 @@ container ──► всё (единственное место сборки)  �
 хендлеров и сервера. DI-фреймворка нет, глобальных синглтонов нет: логгер,
 провайдеры телеметрии и пул передаются аргументами конструкторов.
 
-### Второй транспорт в работе 4
+### gRPC-транспорт
 
-В работе 4 появится gRPC. Домен, usecase и репозиторий не меняются. Добавится:
+Второй транспорт работает рядом с HTTP на `GRPC_ADDR` (в окружении `:9091`).
+Домен, usecase и репозиторий общие: `container` создаёт один набор usecase и
+отдаёт его обоим серверам. gRPC-слой только разбирает protobuf, зовёт usecase
+и переводит ошибку в код.
 
-- `internal/grpc/trip/{create,get,finish}`: свои хендлеры, каждый объявит в
-  `contract.go` тот же узкий интерфейс usecase и переведёт protobuf в
-  `model.CreateTripInput`;
-- `internal/grpc/domainerror`: свой маппинг доменных ошибок в gRPC-коды
-  (`ErrTripNotFound` → `NOT_FOUND` и т.д.), тоже в одном месте;
-- в `container`: создание gRPC-сервера из тех же экземпляров usecase, в
-  `main`: его запуск и остановка.
+Раскладка:
 
-Именно поэтому usecase не принимает типы `api` и не знает про HTTP-коды: иначе
-второй транспорт пришлось бы встраивать в бизнес-логику.
+- `internal/grpc/trip/{create,get,finish,addposition,listpositions}`: ручки,
+  каждая со своим узким интерфейсом usecase в `contract.go`;
+- `internal/grpc/convert`: protobuf ↔ модель (UUID, `Timestamp`, статус);
+- `internal/grpc/grpcerror`: единственный `switch` «ошибка → код gRPC»;
+- `internal/grpc/interceptor`: `Recover`, `Tracing`, `Logging`, `Metrics`;
+- `internal/grpc/server`: адаптер `tripv1.TripServiceServer`, health,
+  reflection, запуск и остановка.
+
+**Методы** (сервис `tripgo.trip.v1.TripService`): `CreateTrip`, `GetTrip`,
+`FinishTrip`, `AddPosition`, `ListPositions`. Те же операции, что и в HTTP;
+фильтров у `ListPositions` нет, как и в HTTP-контракте.
+
+**Вызов через grpcurl** (reflection включён, `.proto` не нужен):
+
+```bash
+grpcurl -plaintext localhost:9091 list
+grpcurl -plaintext localhost:9091 describe tripgo.trip.v1.CreateTripRequest
+grpcurl -plaintext localhost:9091 grpc.health.v1.Health/Check
+
+grpcurl -plaintext -d '{
+  "user_id": "5cb72c04-7650-45c9-a79b-bcdba0631e0c",
+  "driver_id": "a3c2e8f4-1b6d-4c3a-9e5f-0d7b8a1c2e34",
+  "start_point": {"latitude": 55.75, "longitude": 37.61},
+  "end_point": {"latitude": 55.80, "longitude": 37.70},
+  "price": 1500
+}' localhost:9091 tripgo.trip.v1.TripService/CreateTrip
+
+grpcurl -plaintext -d '{"trip_id": "<id>"}' localhost:9091 tripgo.trip.v1.TripService/GetTrip
+grpcurl -plaintext -d '{"trip_id": "<id>", "coordinates": {"latitude": 55.76, "longitude": 37.62}, "recorded_at": "2026-12-10T19:00:00Z"}' \
+  localhost:9091 tripgo.trip.v1.TripService/AddPosition
+grpcurl -plaintext -d '{"trip_id": "<id>"}' localhost:9091 tripgo.trip.v1.TripService/ListPositions
+grpcurl -plaintext -d '{"trip_id": "<id>"}' localhost:9091 tripgo.trip.v1.TripService/FinishTrip
+```
+
+**Ошибки → коды gRPC** (одно место, `internal/grpc/grpcerror`):
+
+| Ошибка | Код |
+|---|---|
+| `*trip.ValidationError`, ошибка разбора запроса (не UUID, нет вложенного сообщения) | `InvalidArgument` |
+| `ErrTripNotFound` | `NotFound` |
+| `ErrTripCompleted` | `FailedPrecondition` |
+| `ErrDriverBusy` | `AlreadyExists` |
+| всё остальное, в том числе паника | `Internal` без деталей, подробности в логе |
+
+**Interceptor'ы.** Порядок такой же, как у HTTP: Recover → Tracing → Logging →
+Metrics → ручка.
+
+- `Tracing` это stats-хендлер `otelgrpc` (`grpc.StatsHandler`). Он срабатывает
+  до перехватчиков и кладёт спан в `ctx`, поэтому остальные видят его снаружи
+  и внутри цепочки: записи `Recover` и `Logging` получают `trace_id` и
+  `span_id`, а паника, превращённая в `Internal`, помечает спан ошибкой. Имя
+  спана `tripgo.trip.v1.TripService/CreateTrip`, контекст трейса приходит в
+  метаданных (W3C TraceContext). Метрики `otelgrpc` выключены (как у
+  `otelhttp`): гистограмму пишет `Metrics`.
+- `Recover` превращает панику в `Internal "internal error"`, пишет значение и
+  стектрейс в лог один раз, процесс не падает.
+- `Logging`: одна запись `rpc handled` на вызов (`rpc.service`, `rpc.method`,
+  `rpc.grpc.status_code`, `grpc_code`, `duration_ms`). `Error` для `Internal`,
+  `Unknown`, `DataLoss`, остальное `Info`, как 4xx в HTTP.
+- `Metrics`: `rpc.server.duration` (см. Observability).
+
+Перехватчики unary: у сервиса стримов нет. Reflection работает по стриму и
+мимо них проходит (спан для него создаёт stats-хендлер), а unary-вызов
+`Health/Check` проходит всю цепочку и попадает в лог и метрику, как `/health`
+в HTTP.
+
+**Health и reflection.** Зарегистрирован `grpc.health.v1.Health`: статус
+`SERVING` для `""` и `tripgo.trip.v1.TripService` выставляется при старте,
+при остановке `NOT_SERVING` ставится до `GracefulStop`. Reflection включён
+через `reflection.Register`.
+
+**Запуск и остановка.** `main` запускает HTTP и gRPC в отдельных горутинах;
+если любой из них упал (например, занят порт), останавливается весь сервис.
+По сигналу параллельно идут `http.Server.Shutdown` и gRPC `Shutdown` (health
+`NOT_SERVING`, затем `GracefulStop`); если бюджет `SHUTDOWN_TIMEOUT` кончился,
+gRPC обрывается через `Stop`. Только после остановки обоих транспортов
+выполняется `container.Close` (воркеры, телеметрия, пул).
 
 ### Отступления от раскладки из задания
 
@@ -274,7 +389,7 @@ container ──► всё (единственное место сборки)  �
 сканер (tick POSITION_CHECK_INTERVAL)
   │  FindStaleActive(POSITION_STALE_AFTER)
   ▼
-inFlight[tripID] = token ──► очередь (chan job, POSITION_QUEUE_SIZE) ──► воркеры (POSITION_WORKERS) ──► Push Service (POST /api/v1/push)
+inFlight[tripID] = token ──► очередь (chan job, POSITION_QUEUE_SIZE) ──► воркеры (POSITION_WORKERS) ──► Push Service (gRPC SendPush)
   ▲                                                                                                        (таймаут PUSH_REQUEST_TIMEOUT)
   │  Cancel(tripID) удаляет запись из inFlight
 POST /api/v1/trips/{tripId}/positions (usecase addposition)
@@ -288,9 +403,39 @@ POST /api/v1/trips/{tripId}/positions (usecase addposition)
 | `POSITION_STALE_AFTER` | порог устаревания `COALESCE(last_position_at, started_at)` | `> 0` |
 | `POSITION_WORKERS` | количество горутин-воркеров | `>= 1` |
 | `POSITION_QUEUE_SIZE` | ёмкость буферизованной очереди задач | `>= 1` |
-| `PUSH_HTTP_URL` | базовый URL Push Service (`POST /api/v1/push`) | `http`/`https` URL с хостом |
+| `PUSH_GRPC_ADDR` | адрес gRPC Push Service, `host:port` | не пустой |
 | `PUSH_ADMIN_URL` | админ-URL мок-сервера Push Service (в `.env` для окружения `tripgoctl`; сам сервис не читает) | — |
-| `PUSH_REQUEST_TIMEOUT` | таймаут одного HTTP-запроса в Push Service | `> 0` |
+| `PUSH_REQUEST_TIMEOUT` | таймаут одного gRPC-вызова Push Service | `> 0` |
+
+### Push Service по gRPC
+
+С ЛР4 `internal/gateway/push` ходит в Push Service по gRPC
+(`tripgo.push.v1.PushService/SendPush`), адрес берётся из `PUSH_GRPC_ADDR`.
+Интерфейс `pushSender.RequestPosition(ctx, tripID, driverID)` остался прежним,
+поэтому `internal/usecase` и `internal/worker` не менялись
+(`git diff -- internal/usecase internal/worker` пуст).
+
+- Соединение создаётся один раз в `container` через `grpc.NewClient` и
+  переиспользуется всеми воркерами, закрывается в `Container.Close`.
+- На каждый вызов `context.WithTimeout(PUSH_REQUEST_TIMEOUT)`, ровно одна попытка
+  без ретраев: политикой повторов управляет вызывающий слой.
+- Запрос: `request_id` (новый UUID), `recipient_id` (водитель),
+  `kind=PUSH_KIND_REQUEST_POSITION`, `data{trip_id}`.
+- Успех (`OK`) возвращает `nil`. Любой другой исход возвращается как
+  `*push.Error{Code, Msg}` с исходной ошибкой gRPC внутри (`Unwrap`). Код входит
+  в текст ошибки, который воркер пишет в Warn-лог, поэтому `Unavailable`,
+  `DeadlineExceeded` и `ResourceExhausted` различаются в логе. Клиентские ошибки
+  (`InvalidArgument`) тоже приходят как `*push.Error` с соответствующим кодом.
+- Метрика `rpc.client.duration` (секунды; `rpc.system`, `rpc.service`,
+  `rpc.method`, `rpc.grpc.status_code`) пишется клиентским перехватчиком внутри
+  гейтвея, потому что метрики воркера менять нельзя. Метрики самого `otelgrpc`
+  отключены, как и у сервера.
+- Трассировка: `otelgrpc.NewClientHandler`, W3C `traceparent` уходит в метаданных.
+
+**Почему HTTP-реализацию удалили.** Две реализации одного гейтвея, выбираемые по
+env, удваивают код, тесты и конфиг (отдельный URL) ради транспорта, который в
+сервисе больше не нужен. Интерфейс потребителя узкий, так что при необходимости
+вернуть HTTP можно из истории git, не трогая воркер.
 
 ### Очередь, дедупликация и отмена
 
@@ -315,19 +460,207 @@ POST /api/v1/trips/{tripId}/positions (usecase addposition)
 По сигналу `SIGINT` / `SIGTERM` остановка идёт в следующем порядке (общий
 бюджет `SHUTDOWN_TIMEOUT`):
 
-1. `http.Server.Shutdown(ctx)` — перестаём принимать новые запросы и ждём
-   текущие (включая `POST .../positions`, которые могут вызывать `Cancel`).
+1. `http.Server.Shutdown(ctx)` и gRPC `Shutdown(ctx)` (health `NOT_SERVING`,
+   `GracefulStop`, по истечении бюджета `Stop`) идут параллельно: перестаём
+   принимать новые запросы и ждём текущие (включая `POST .../positions`,
+   которые могут вызывать `Cancel`).
 2. Остановка сканера (`scannerCancel` + ожидание `scannerWg`) и закрытие
    `queue`.
 3. Доработка оставшихся задач в очереди воркерами (`workersWg`). При истечении
-   `ctx` отменяется `workersCancel`, обрывая активные HTTP-запросы.
-4. `telemetry.Shutdown(ctx)` — дозапись накопленных трейсов и последний сбор
+   `ctx` отменяется `workersCancel`, обрывая активные запросы к Push Service.
+4. `producer.Close()` — закрытие клиента брокера. Публикации синхронные и
+   запросы уже остановлены, поэтому в буфере ничего нет; закрываем до
+   телеметрии, чтобы спаны и метрики последних публикаций попали в экспорт.
+5. `telemetry.Shutdown(ctx)` — дозапись накопленных трейсов и последний сбор
    метрик (`tripgo.trips.active` ходит в БД).
-5. `pushClient.Close()` — закрытие idle-соединений HTTP-клиента Push Service.
-6. `pool.Close()` — закрытие пула PostgreSQL.
+6. `pushClient.Close()` — закрытие gRPC-соединения с Push Service.
+7. `pool.Close()` — закрытие пула PostgreSQL.
 
 Отсутствие утечек горутин во всех режимах работы и остановки проверяет
 `goleak.VerifyTestMain` в `internal/worker/positions/main_test.go`.
+
+## Публикация событий (Kafka)
+
+При завершении поездки сервис публикует `TripCompletedEvent` в Redpanda.
+Формат задаёт `contracts/events/README.md`: тело JSON (не protobuf), поэтому
+сообщение читается глазами в Redpanda Console.
+
+| Параметр | Значение |
+|---|---|
+| Топик | `TRIP_EVENTS_TOPIC`, `trip.events.v1` |
+| Ключ | `trip_id` |
+| Заголовки | `event_type=trip.completed`, `event_id` (новый UUID на событие), `content-type: application/json`, `traceparent` (W3C TraceContext) |
+| Тело | `event_id`, `event_type`, `trip_id`, `user_id`, `driver_id`, `price`, `started_at`, `finished_at`, `occurred_at`; время RFC 3339 в UTC |
+
+Раскладка по слоям:
+
+- `internal/infra/kafka`: `Producer` поверх `kgo.Client` (franz-go). Метод
+  `Publish(ctx, topic, key, headers, value)` синхронный (`ProduceSync`) с
+  таймаутом 3 с, `acks=all` и идемпотентный producer (по умолчанию в
+  franz-go). Здесь же спан `publish` (kind `PRODUCER`, `messaging.system`,
+  `messaging.destination.name`), гистограмма `messaging.publish.duration` и
+  запись `traceparent` в заголовки. Про формат сообщений пакет не знает.
+- `internal/events/tripevents`: превращает доменную `trip.Trip` в ключ,
+  заголовки и JSON, считает `tripgo.events.published`.
+- Usecase `finish` знает только интерфейс `eventPublisher` с методом
+  `PublishTripCompleted(ctx, trip.Trip)`. Публикация идёт после коммита,
+  вне `tx.Do`: брокер нельзя откатить вместе с базой.
+
+Брокер подключается лениво, при старте `Ping` не делаем: недоступный Redpanda
+не мешает запуску, как и недоступный коллектор. Событие в этом случае теряется
+и видно в логе и метрике.
+
+**Гарантия доставки: at-most-once, best effort.** Ошибка публикации пишется в
+лог уровнем `Error`, считается в `tripgo.events.published{result="error"}`, но
+поездку не откатывает: клиент получает `200`, завершение уже закоммичено. Но
+событие может потеряться:
+
+1. процесс упал между `COMMIT` и `Publish`: поездка завершена, события нет;
+2. брокер недоступен или не ответил за 3 с: `Publish` вернул ошибку, повтора
+   нет;
+3. запрос на публикацию отправлен, но подтверждение не дошло: исход неизвестен.
+
+Дубли исключены (идемпотентный producer, повторов на уровне сервиса нет), но
+повторную доставку потребитель всё равно должен отсекать по `event_id`.
+Потерю закрывает transactional outbox в лабораторной работе 5: событие
+пишется в ту же транзакцию, что и смена статуса, а отдельный воркер публикует
+его после коммита.
+
+Отмена контекста запроса публикацию не обрывает (`context.WithoutCancel`):
+клиент мог отключиться, а поездка уже завершена. Предел один, таймаут 3 с.
+Если брокер лежит, `finish` из-за этого отвечает на 3 с дольше.
+
+Как посмотреть: `rpk topic consume trip.events.v1 --num 1 --brokers "$BROKER_BROKERS"`
+или Redpanda Console (URL в `tripgoctl connect`) → Topics → `trip.events.v1` →
+Messages: там виден ключ, заголовки и JSON. Трейс с спаном `publish` лежит в
+Jaeger в одном трейсе с `POST /api/v1/trips/{tripId}/finish`.
+
+## Идемпотентное создание поездки по команде (inbox)
+
+Команда `trip.commands.v1` может прийти повторно (at-least-once), поэтому
+создание по команде идемпотентно. Миграция
+`00005_create_processed_commands.sql` добавляет таблицу `processed_commands`:
+
+| Колонка | Тип | Назначение |
+|---|---|---|
+| `command_id` | `UUID PRIMARY KEY` | идентификатор команды, по нему отличают повтор |
+| `trip_id` | `UUID NOT NULL REFERENCES trips(id) ON DELETE CASCADE` | поездка, созданная по команде |
+| `processed_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | время обработки, есть индекс `processed_commands_processed_at_idx` |
+
+`Usecase.CreateFromCommand` в одной транзакции делает:
+
+1. `IsCommandProcessed`: команда уже есть → `ErrDuplicateCommand`, поездка не
+   создаётся;
+2. `trip.New` → `Save` → `AddStatusHistory` (то же тело, что у `Create`);
+3. `MarkCommandProcessed`: `INSERT ... ON CONFLICT (command_id) DO NOTHING`,
+   вставка не прошла (гонка двух доставок) → `ErrDuplicateCommand` и откат.
+
+Порядок «сначала проверка» важен. Если сначала создать поездку, повтор
+команды упрётся в `trips_one_active_per_driver_idx`, `Save` вернёт
+`ErrDriverBusy` раньше, чем мы поймём, что это дубль, и сообщение уедет в DLQ.
+`ON CONFLICT DO NOTHING` не даёт `23505`, поэтому конфликт по `command_id`
+никогда не превращается в `ErrDriverBusy`. Метрика `TripCreated` растёт только
+после коммита. `ErrDuplicateCommand` видит только consumer, HTTP и gRPC его
+не получают. HTTP- и gRPC-поведение `Create` не менялось.
+
+## Consumer команд и DLQ
+
+Сервис читает `trip.commands.v1` (`TRIP_COMMANDS_TOPIC`) в группе `trip-service`
+(`CONSUMER_GROUP`) и создаёт поездки идемпотентно (см. раздел про inbox выше).
+Формат команды задаёт `contracts/events/README.md`.
+
+Раскладка по слоям:
+
+- `internal/consumer/tripcommands`: обработчик одного сообщения. Разбирает
+  JSON (неизвестные поля игнорируются), проверяет обязательные поля и UUID,
+  вызывает `CreateFromCommand` и возвращает `Result` (`ok`,
+  `duplicate` или `dlq` с причиной). Про брокер не знает.
+- `internal/infra/kafka/consumer.go`: цикл на `kgo.Client` с `ConsumerGroup`,
+  `DisableAutoCommit()` и `BlockRebalanceOnPoll()`. Спан `consume` (kind
+  `CONSUMER`) продолжает трейс из заголовка `traceparent`, то есть `publish` →
+  `consume` → запросы в бд лежат в одном трейсе.
+- `internal/container`: собирает обработчик и consumer, запускает его в
+  `Start`, останавливает первым в `Close`.
+
+**Цикл.** `PollFetches` → на каждую партицию своя горутина (не больше 8
+одновременно, `errgroup.SetLimit`), внутри партиции записи строго по порядку
+→ ждём все горутины → `CommitRecords` по последней полностью обработанной
+записи каждой партиции → `AllowRebalance`. Пока пачка в работе,
+`BlockRebalanceOnPoll` не даёт отобрать партицию. Коммит идёт синхронно и
+после обработки, поэтому оффсет никогда не уходит за необработанную запись.
+Ключ `driver_id` держит команды одного водителя в одной партиции, а значит и в
+одном порядке.
+
+**Гарантия.** At-least-once: между обработкой и коммитом может случиться
+ребалансировка или рестарт, запись придёт второй раз. Вместе с таблицей
+`processed_commands` (идемпотентность в одной транзакции с созданием поездки)
+получается effectively-once: поездка создаётся один раз.
+
+**Что делаем с исходом.** Ретраев в этой работе нет (п. 5.4 и 5.7 задания):
+любая необработанная команда уезжает в DLQ, оффсет коммитится.
+
+| Исход | Когда | Что делаем | `tripgo.commands.consumed` |
+|---|---|---|---|
+| `ok` | поездка создана | коммит | `result=ok` |
+| `duplicate` | `command_id` уже есть в `processed_commands` | коммит, лог `Info` | `result=duplicate` |
+| `dlq`, `invalid_json` | тело не JSON, лишние данные после объекта, неверный тип поля | DLQ, коммит, лог `Error` | `result=dlq` |
+| `dlq`, `invalid_payload` | нет `command_id`, `user_id`, `driver_id`, `start_point`, `end_point`, `price` или координаты, битый UUID, `issued_at` не RFC 3339 | DLQ, коммит | `result=dlq` |
+| `dlq`, `validation_error` | домен отверг данные (диапазон координат, цена и т. д.), та же валидация, что у `POST /api/v1/trips` | DLQ, коммит | `result=dlq` |
+| `dlq`, `driver_busy` | новый `command_id`, но у водителя уже есть активная поездка | DLQ, коммит | `result=dlq` |
+| `dlq`, `processing_error` | любая другая ошибка usecase (бд недоступна, таймаут, обрыв транзакции) и паника обработчика | DLQ, коммит | `result=dlq` |
+
+**Почему DLQ, а не бесконечный ретрай.** Сообщение, которое не получается
+обработать, нельзя оставлять в партиции и пробовать снова и снова: оффсет не
+двинется, и вся партиция встанет, а вместе с ней все команды за ним (ядовитое
+сообщение, poison message). DLQ убирает такую запись с дороги, партиция
+продолжает работать, а сообщение сохраняется для разбора.
+
+Цена упрощения: команда, которая не прошла из-за моргнувшей бд, тоже уедет в
+DLQ, хотя со второй попытки прошла бы. Что делать с DLQ дальше: смотреть
+сообщения по `dlq.reason` и `dlq.error`, исправлять причину (данные или код) и
+класть команду обратно в `trip.commands.v1` (с тем же `command_id` повтор
+безопасен, его отсекает inbox). В проде перед DLQ делают ретраи с backoff,
+отдельный retry-топик для временных сбоев и автоматический реплей; это
+задел на лабораторную работу 5.
+
+**DLQ.** Топик `trip.commands.v1.dlq` (`TRIP_COMMANDS_DLQ_TOPIC`). Сообщение
+уезжает как есть (ключ, тело и исходные заголовки), плюс заголовки:
+
+| Заголовок | Значение |
+|---|---|
+| `dlq.reason` | `invalid_json`, `invalid_payload`, `validation_error` или `driver_busy` |
+| `dlq.error` | текст ошибки (до 1 КБ) |
+| `dlq.original_topic` | исходный топик |
+| `dlq.original_partition` | партиция |
+| `dlq.original_offset` | оффсет |
+| `dlq.occurred_at` | время отправки в DLQ, RFC 3339 UTC |
+
+Отправка синхронная (`Producer.Publish`, `acks=all`), логируется уровнем
+`Error`, коммит только после подтверждения брокера. **Если DLQ недоступен**,
+запись не коммитится: партиция стоит, отправка повторяется с той же
+экспоненциальной паузой (0,5 с, потолок 10 с), пока брокер не ответит (обработчик второй раз не
+вызывается), это не повтор обработки сообщения, а ожидание брокера. Сообщение,
+которое нигде не сохранено, пропускать нельзя.
+
+**Остановка.** Контекст опроса отменяется, цикл дорабатывает текущую запись
+(ожидание доступности DLQ прерывается), коммитит то, что обработано, и только потом
+`Close()` клиента: он покидает группу. Порядок в `Container.Close`: consumer →
+сканер и воркеры → producer → телеметрия → gRPC-клиент Push → пул бд. Consumer
+первым, потому что ему нужны пул бд (usecase) и producer (DLQ), а HTTP и gRPC
+к этому моменту уже остановлены. Если `SHUTDOWN_TIMEOUT` истёк раньше, клиент
+закрывается принудительно, необработанные записи придут снова.
+
+**Метрики.** `tripgo.commands.consumed{result}` считает исход после того, как
+он доведён до конца (для `dlq` после подтверждения DLQ).
+`tripgo.consumer.lag` снимается при сборе метрик через `kadm.Client.Lag`:
+сумма отставания группы по топику команд, таймаут запроса 3 с.
+
+**Как отправить команду.** Redpanda Console (URL в `tripgoctl connect`) →
+Topics → `trip.commands.v1` → Actions → Publish message: ключ `driver_id`,
+значение JSON из `contracts/events/README.md` с новым `command_id`. Три
+сценария: валидная команда создаёт поездку; та же команда ещё раз ничего не
+создаёт (`result=duplicate`); битое сообщение (например `{broken`) появляется в
+`trip.commands.v1.dlq` с заголовками `dlq.*` и не блокирует партицию.
 
 ## Observability
 
@@ -360,8 +693,9 @@ Prometheus, ни Jaeger, только OpenTelemetry. Ссылки на инте�
 - Фоновый опрос: спан сканера `positions.scan` и корневой спан воркера
   `positions.request` связаны через `SpanLink` (`positions.scan` →
   `positions.request`), чтобы трейс сканирования не держался открытым на время
-  выполнения очереди. Внутри `positions.request` транспорт `otelhttp` создаёт
-  клиентский спан `POST /api/v1/push` и прокидывает `traceparent` в Push Service.
+  выполнения очереди. Внутри `positions.request` stats-хендлер `otelgrpc` создаёт
+  клиентский спан вызова `tripgo.push.v1.PushService/SendPush` и прокидывает
+  `traceparent` в метаданных gRPC.
 - Ошибка помечает спан `codes.Error` и пишет `error.type`: для ответа 5xx код
   статуса, для ошибки БД код SQLSTATE (например, `23505` у занятого водителя).
 - Сэмплирование задаёт `OTEL_TRACES_SAMPLER`.
@@ -372,11 +706,17 @@ Prometheus, ни Jaeger, только OpenTelemetry. Ссылки на инте�
 |---|---|---|
 | `http.server.request.duration` | histogram, с | `http.request.method`, `http.route`, `http.response.status_code` |
 | `http.server.active_requests` | up-down counter | `http.request.method`, `http.route` |
+| `rpc.server.duration` | histogram, с | `rpc.system`, `rpc.service`, `rpc.method`, `rpc.grpc.status_code` |
+| `rpc.client.duration` | histogram, с | `rpc.system`, `rpc.service`, `rpc.method`, `rpc.grpc.status_code` |
 | `db.client.operation.duration` | histogram, с | `db.operation.name`, `db.collection.name`, `error.type` |
 | `tripgo.trips.created` | counter | — |
 | `tripgo.trips.completed` | counter | — |
 | `tripgo.trips.active` | gauge | — |
 | `tripgo.positions.saved` | counter | — |
+| `messaging.publish.duration` | histogram, с | `messaging.destination.name` |
+| `tripgo.events.published` | counter | `event_type`, `result` (`ok`, `error`); `error` значит, что событие потеряно |
+| `tripgo.commands.consumed` | counter | `result` (`ok`, `duplicate`, `dlq`) |
+| `tripgo.consumer.lag` | gauge | — |
 | `tripgo.stale_checks` | counter | `result` (`queued`, `duplicate`, `dropped`) |
 | `tripgo.position_requests.queue.size` | gauge | — |
 | `tripgo.position_requests.workers.active` | gauge | — |
@@ -449,6 +789,7 @@ curl -sS -i localhost:8080/ready
 | Переменная | Что задаёт |
 |---|---|
 | `HTTP_ADDR` | адрес HTTP-сервера, например `:8080` |
+| `GRPC_ADDR` | адрес gRPC-сервера, например `:9091` |
 | `LOG_LEVEL` | уровень логов: `debug`, `info`, `warn`, `error` |
 | `SHUTDOWN_TIMEOUT` | общий бюджет на остановку: текущие запросы, отправка телеметрии |
 | `DATABASE_URL` | строка подключения к PostgreSQL |
@@ -463,8 +804,14 @@ curl -sS -i localhost:8080/ready
 | `OTEL_TRACES_SAMPLER` | сэмплер трейсов, например `parentbased_always_on` |
 | `POSITION_CHECK_INTERVAL`, `POSITION_STALE_AFTER` | период сканера и порог устаревания координат |
 | `POSITION_WORKERS`, `POSITION_QUEUE_SIZE` | число воркеров и размер очереди опроса |
-| `PUSH_HTTP_URL`, `PUSH_REQUEST_TIMEOUT` | адрес Push Service и таймаут одного запроса (см. «Опрос устаревших поездок») |
+| `PUSH_REQUEST_TIMEOUT` | таймаут одного вызова Push Service (см. «Опрос устаревших поездок») |
 | `PUSH_ADMIN_URL` | админ-URL мок-сервера Push Service в `.env` (сервис не читает) |
+| `PUSH_GRPC_ADDR` | адрес gRPC Push Service, `host:port` |
+| `BROKER_BROKERS` | адреса брокеров через запятую, например `localhost:24092`; пробелы вокруг адресов обрезаются, пустой элемент списка ошибка |
+| `TRIP_EVENTS_TOPIC` | топик событий поездок, `trip.events.v1` |
+| `TRIP_COMMANDS_TOPIC` | топик команд, `trip.commands.v1` |
+| `TRIP_COMMANDS_DLQ_TOPIC` | топик необработанных команд (DLQ), `trip.commands.v1.dlq` |
+| `CONSUMER_GROUP` | группа потребителей команд, `trip-service` |
 
 `OTEL_*` — стандартные переменные OpenTelemetry: адрес, атрибуты и сэмплер
 SDK читает из окружения сам, сервис только проверяет, что они заданы.
@@ -613,7 +960,7 @@ usecase не зависит от OpenTelemetry, а в тестах мок про
 
 **Остановка.** По сигналу: `http.Server.Shutdown` (перестаём принимать
 запросы, ждём текущие), затем остановка сканера и доработка очереди воркерами,
-затем отправка оставшейся телеметрии, затем закрытие HTTP-клиента Push Service
+затем отправка оставшейся телеметрии, затем закрытие gRPC-соединения с Push Service
 и пула БД. Телеметрия раньше пула, потому что последний сбор метрик ходит в бд
 за `tripgo.trips.active`. Общий бюджет `SHUTDOWN_TIMEOUT`.
 

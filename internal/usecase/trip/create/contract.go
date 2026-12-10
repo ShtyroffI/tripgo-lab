@@ -15,6 +15,9 @@ type (
 	tripRepository interface {
 		Save(ctx context.Context, t trip.Trip) error
 		AddStatusHistory(ctx context.Context, tripID uuid.UUID, from *trip.Status, to trip.Status, reason string) error
+		// Inbox команд из Kafka: идемпотентность создания по command_id
+		IsCommandProcessed(ctx context.Context, commandID uuid.UUID) (bool, error)
+		MarkCommandProcessed(ctx context.Context, commandID, tripID uuid.UUID) (inserted bool, err error)
 	}
 
 	txManager interface {
