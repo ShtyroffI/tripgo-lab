@@ -72,10 +72,13 @@
 - Docker: нужен `tripgoctl` и интеграционным тестам (`testcontainers` поднимает PostgreSQL)
 - `tripgoctl`: PostgreSQL, коллектор OpenTelemetry, Jaeger, Prometheus, Grafana
 - `make`, `golangci-lint` v2
+- `protoc` для `make generate` (`brew install protobuf`)
 - `curl`, `jq`, `psql` для ручной проверки (по желанию)
 
 `oapi-codegen`, `goose` и `mockgen` ставить не нужно: это tool-зависимости из
-`go.mod`, они запускаются через `go tool`.
+`go.mod`, они запускаются через `go tool`. Так же подключены плагины
+`protoc-gen-go` и `protoc-gen-go-grpc`: `make generate` генерирует gRPC-код из
+`contracts/proto` в `internal/generated`, ставить плагины глобально не нужно.
 
 ## Как запустить
 
@@ -100,7 +103,7 @@ tripgoctl environment stop
 |---|---|
 | `make run` | запускает сервис |
 | `make migrate` / `make migrate-down` | накатывает / откатывает все миграции |
-| `make generate` | вся кодогенерация: `api/api.gen.go` из OpenAPI и моки `mocks_test.go` (`go generate`) |
+| `make generate` | вся кодогенерация: `api/api.gen.go` из OpenAPI, gRPC-код из proto в `internal/generated` (нужен `protoc`) и моки `mocks_test.go` (`go generate`) |
 | `make lint` | `golangci-lint run ./...` с конфигом `.golangci.yml` |
 | `make test` | unit-тесты с `-race` (без Docker); в конце печатает общее покрытие и покрытие `domain` + `usecase` |
 | `make test-integration` | интеграционные тесты репозитория (нужен Docker) |
