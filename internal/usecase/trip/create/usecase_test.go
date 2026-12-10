@@ -161,3 +161,145 @@ func TestUsecase_Create_RepositoryError(t *testing.T) {
 		})
 	}
 }
+
+// Тесты CreateFromCommand: идемпотентное создание по команде из Kafka
+
+func TestUsecase_CreateFromCommand_Success(t *testing.T) {
+	t.Parallel()
+
+	uc, repo, tx, metrics := newUsecase(t)
+	in := validInput()
+	commandID := uuid.New()
+
+	var saved trip.Trip
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTx)
+	gomock.InOrder(
+		repo.EXPECT().IsCommandProcessed(gomock.Any(), commandID).Return(false, nil),
+		repo.EXPECT().Save(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, tr trip.Trip) error {
+				saved = tr
+				return nil
+			},
+		),
+		repo.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any(), nil, trip.StatusActive, gomock.Any()).Return(nil),
+		repo.EXPECT().MarkCommandProcessed(gomock.Any(), commandID, gomock.Any()).DoAndReturn(
+			func(_ context.Context, _, tripID uuid.UUID) (bool, error) {
+				assert.Equal(t, saved.ID, tripID)
+				return true, nil
+			},
+		),
+		metrics.EXPECT().TripCreated(gomock.Any()).Times(1),
+	)
+
+	got, err := uc.CreateFromCommand(t.Context(), commandID, in)
+
+	require.NoError(t, err)
+	assert.Equal(t, saved, got)
+	assert.Equal(t, trip.StatusActive, got.Status)
+	assert.Equal(t, in.DriverID, got.DriverID)
+}
+
+func TestUsecase_CreateFromCommand_Duplicate(t *testing.T) {
+	t.Parallel()
+
+	uc, repo, tx, _ := newUsecase(t)
+	commandID := uuid.New()
+
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTx)
+	repo.EXPECT().IsCommandProcessed(gomock.Any(), commandID).Return(true, nil)
+	// Save, Mark и метрика не ожидаются: дубль отсекается до вставки поездки
+
+	_, err := uc.CreateFromCommand(t.Context(), commandID, validInput())
+
+	require.ErrorIs(t, err, trip.ErrDuplicateCommand)
+	require.NotErrorIs(t, err, trip.ErrDriverBusy)
+}
+
+func TestUsecase_CreateFromCommand_DriverBusy(t *testing.T) {
+	t.Parallel()
+
+	uc, repo, tx, _ := newUsecase(t)
+	commandID := uuid.New()
+
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTx)
+	gomock.InOrder(
+		repo.EXPECT().IsCommandProcessed(gomock.Any(), commandID).Return(false, nil),
+		repo.EXPECT().Save(gomock.Any(), gomock.Any()).Return(trip.ErrDriverBusy),
+	)
+	// AddStatusHistory, Mark и метрика не ожидаются
+
+	_, err := uc.CreateFromCommand(t.Context(), commandID, validInput())
+
+	require.ErrorIs(t, err, trip.ErrDriverBusy)
+	require.NotErrorIs(t, err, trip.ErrDuplicateCommand)
+}
+
+func TestUsecase_CreateFromCommand_MarkRace(t *testing.T) {
+	t.Parallel()
+
+	uc, repo, tx, _ := newUsecase(t)
+	commandID := uuid.New()
+
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTx)
+	gomock.InOrder(
+		repo.EXPECT().IsCommandProcessed(gomock.Any(), commandID).Return(false, nil),
+		repo.EXPECT().Save(gomock.Any(), gomock.Any()).Return(nil),
+		repo.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any(), nil, trip.StatusActive, gomock.Any()).Return(nil),
+		repo.EXPECT().MarkCommandProcessed(gomock.Any(), commandID, gomock.Any()).Return(false, nil),
+	)
+
+	_, err := uc.CreateFromCommand(t.Context(), commandID, validInput())
+
+	require.ErrorIs(t, err, trip.ErrDuplicateCommand)
+}
+
+func TestUsecase_CreateFromCommand_MarkError(t *testing.T) {
+	t.Parallel()
+
+	uc, repo, tx, _ := newUsecase(t)
+	commandID := uuid.New()
+	dbErr := errors.New("db down")
+
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTx)
+	gomock.InOrder(
+		repo.EXPECT().IsCommandProcessed(gomock.Any(), commandID).Return(false, nil),
+		repo.EXPECT().Save(gomock.Any(), gomock.Any()).Return(nil),
+		repo.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any(), nil, trip.StatusActive, gomock.Any()).Return(nil),
+		repo.EXPECT().MarkCommandProcessed(gomock.Any(), commandID, gomock.Any()).Return(false, dbErr),
+	)
+
+	_, err := uc.CreateFromCommand(t.Context(), commandID, validInput())
+
+	require.ErrorIs(t, err, dbErr)
+	require.NotErrorIs(t, err, trip.ErrDuplicateCommand)
+}
+
+func TestUsecase_CreateFromCommand_CheckError(t *testing.T) {
+	t.Parallel()
+
+	uc, repo, tx, _ := newUsecase(t)
+	commandID := uuid.New()
+	dbErr := errors.New("db down")
+
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTx)
+	repo.EXPECT().IsCommandProcessed(gomock.Any(), commandID).Return(false, dbErr)
+
+	_, err := uc.CreateFromCommand(t.Context(), commandID, validInput())
+
+	require.ErrorIs(t, err, dbErr)
+}
+
+func TestUsecase_CreateFromCommand_InvalidInput(t *testing.T) {
+	t.Parallel()
+
+	// Моки без EXPECT: ни tx, ни репозиторий не вызываются
+	uc, _, _, _ := newUsecase(t)
+	in := validInput()
+	in.Price = -1
+
+	_, err := uc.CreateFromCommand(t.Context(), uuid.New(), in)
+
+	var vErr *trip.ValidationError
+	require.ErrorAs(t, err, &vErr)
+	assert.Equal(t, "price", vErr.Field)
+}

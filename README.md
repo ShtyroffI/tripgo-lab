@@ -496,6 +496,34 @@ env, удваивают код, тесты и конфиг (отдельный U
 Messages: там виден ключ, заголовки и JSON. Трейс с спаном `publish` лежит в
 Jaeger в одном трейсе с `POST /api/v1/trips/{tripId}/finish`.
 
+## Идемпотентное создание поездки по команде (inbox)
+
+Команда `trip.commands.v1` может прийти повторно (at-least-once), поэтому
+создание по команде идемпотентно. Миграция
+`00005_create_processed_commands.sql` добавляет таблицу `processed_commands`:
+
+| Колонка | Тип | Назначение |
+|---|---|---|
+| `command_id` | `UUID PRIMARY KEY` | идентификатор команды, по нему отличают повтор |
+| `trip_id` | `UUID NOT NULL REFERENCES trips(id) ON DELETE CASCADE` | поездка, созданная по команде |
+| `processed_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | время обработки, есть индекс `processed_commands_processed_at_idx` |
+
+`Usecase.CreateFromCommand` в одной транзакции делает:
+
+1. `IsCommandProcessed`: команда уже есть → `ErrDuplicateCommand`, поездка не
+   создаётся;
+2. `trip.New` → `Save` → `AddStatusHistory` (то же тело, что у `Create`);
+3. `MarkCommandProcessed`: `INSERT ... ON CONFLICT (command_id) DO NOTHING`,
+   вставка не прошла (гонка двух доставок) → `ErrDuplicateCommand` и откат.
+
+Порядок «сначала проверка» важен. Если сначала создать поездку, повтор
+команды упрётся в `trips_one_active_per_driver_idx`, `Save` вернёт
+`ErrDriverBusy` раньше, чем мы поймём, что это дубль, и сообщение уедет в DLQ.
+`ON CONFLICT DO NOTHING` не даёт `23505`, поэтому конфликт по `command_id`
+никогда не превращается в `ErrDriverBusy`. Метрика `TripCreated` растёт только
+после коммита. `ErrDuplicateCommand` видит только consumer, HTTP и gRPC его
+не получают. HTTP- и gRPC-поведение `Create` не менялось.
+
 ## Observability
 
 Сервис отдаёт метрики и трейсы по OTLP в коллектор из окружения `tripgoctl`,
