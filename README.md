@@ -4,6 +4,33 @@
 как поднять сервис и прогнать тесты, какие переменные окружения он читает, как
 устроен код, что сделано в каждой работе и какие приняты решения.
 
+## Лабораторная работа 4: gRPC и события
+
+Сервис отвечает по gRPC рядом с HTTP, ходит в Push Service по gRPC,
+публикует событие о завершении поездки в Kafka (Redpanda) и создаёт поездки
+по командам из Kafka.
+
+Сделано:
+
+- gRPC-контракт `contracts/proto/trip/v1/trip_service.proto`, код в
+  `internal/generated` через `make generate` (см. [gRPC-транспорт](#grpc-транспорт));
+- gRPC-сервер на тех же usecase: interceptor'ы Recover → Tracing → Logging →
+  Metrics, health, reflection, `GracefulStop` в общем shutdown; маппинг ошибок
+  в одном месте, `internal/grpc/grpcerror`;
+- push-гейтвей переведён с HTTP на gRPC без диффа в `internal/usecase` и
+  `internal/worker` (см. [Push Service по gRPC](#push-service-по-grpc));
+- producer `trip.completed` в `trip.events.v1` после коммита `finish`, где
+  событие может потеряться — в [Публикация событий](#публикация-событий-kafka);
+- inbox `processed_commands` и идемпотентный `CreateFromCommand`
+  (см. [Идемпотентное создание](#идемпотентное-создание-поездки-по-команде-inbox));
+- consumer `trip.commands.v1` с ручным коммитом оффсетов и DLQ
+  `trip.commands.v1.dlq` (см. [Consumer команд и DLQ](#consumer-команд-и-dlq));
+- метрики `rpc.server.duration`, `rpc.client.duration`,
+  `messaging.publish.duration`, `tripgo.events.published`,
+  `tripgo.commands.consumed`, `tripgo.consumer.lag`;
+- тесты: gomock и bufconn для gRPC, testcontainers с Redpanda и Postgres для
+  producer, consumer и сквозного сценария `internal/e2e`.
+
 ## Лабораторная работа 3: координаты и опрос устаревших поездок
 
 Сервис принимает координаты активных поездок, отдаёт маршрут и фоново
