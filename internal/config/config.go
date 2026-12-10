@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -38,7 +37,6 @@ type Config struct {
 	PositionWorkers       int
 	PositionQueueSize     int
 
-	PushHTTPURL        string
 	PushRequestTimeout time.Duration
 	PushGRPCAddr       string
 
@@ -177,7 +175,6 @@ func Load() (Config, error) {
 		PositionWorkers:       l.int("POSITION_WORKERS"),
 		PositionQueueSize:     l.int("POSITION_QUEUE_SIZE"),
 
-		PushHTTPURL:        l.string("PUSH_HTTP_URL"),
 		PushRequestTimeout: l.duration("PUSH_REQUEST_TIMEOUT"),
 		PushGRPCAddr:       l.string("PUSH_GRPC_ADDR"),
 
@@ -241,11 +238,6 @@ func (c Config) validate() []error {
 	}
 	if c.PushRequestTimeout <= 0 {
 		errs = append(errs, errors.New("PUSH_REQUEST_TIMEOUT: должен быть больше 0"))
-	}
-	if u, err := url.ParseRequestURI(c.PushHTTPURL); err != nil ||
-		(u.Scheme != "http" && u.Scheme != "https") ||
-		u.Host == "" {
-		errs = append(errs, fmt.Errorf("PUSH_HTTP_URL: ожидается http или https URL с хостом, задано %q", c.PushHTTPURL))
 	}
 	return errs
 }

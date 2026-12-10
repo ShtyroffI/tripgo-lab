@@ -16,7 +16,7 @@ const (
 	envPositionStaleAfter    = "POSITION_STALE_AFTER"
 	envPositionWorkers       = "POSITION_WORKERS"
 	envPositionQueueSize     = "POSITION_QUEUE_SIZE"
-	envPushHTTPURL           = "PUSH_HTTP_URL"
+	envPushGRPCAddr          = "PUSH_GRPC_ADDR"
 	envPushRequestTimeout    = "PUSH_REQUEST_TIMEOUT"
 	envBrokerBrokers         = "BROKER_BROKERS"
 )
@@ -47,11 +47,10 @@ func setValidEnv(t *testing.T) {
 		envPositionWorkers:       "4",
 		envPositionQueueSize:     "100",
 
-		envPushHTTPURL:        "http://localhost:8090",
 		envPushRequestTimeout: "1s",
 
-		"GRPC_ADDR":      ":9091",
-		"PUSH_GRPC_ADDR": "localhost:24905",
+		"GRPC_ADDR":     ":9091",
+		envPushGRPCAddr: "localhost:24905",
 
 		envBrokerBrokers:          "localhost:24092",
 		"TRIP_EVENTS_TOPIC":       "trip.events.v1",
@@ -89,7 +88,6 @@ func TestLoadValid(t *testing.T) {
 	assert.Equal(t, 4, cfg.PositionWorkers)
 	assert.Equal(t, 100, cfg.PositionQueueSize)
 
-	assert.Equal(t, "http://localhost:8090", cfg.PushHTTPURL)
 	assert.Equal(t, time.Second, cfg.PushRequestTimeout)
 
 	assert.Equal(t, ":9091", cfg.GRPCAddr)
@@ -107,15 +105,6 @@ func TestLoadValid(t *testing.T) {
 		listCfg, err := config.Load()
 		require.NoError(t, err)
 		assert.Equal(t, []string{"a:1", "b:2", "c:3"}, listCfg.BrokerBrokers)
-	})
-
-	t.Run("https push url", func(t *testing.T) {
-		setValidEnv(t)
-		t.Setenv(envPushHTTPURL, "https://push.example.com")
-
-		httpsCfg, err := config.Load()
-		require.NoError(t, err)
-		assert.Equal(t, "https://push.example.com", httpsCfg.PushHTTPURL)
 	})
 }
 
@@ -137,11 +126,7 @@ func TestLoadInvalidPositionAndPush(t *testing.T) {
 		{name: "negative queue size", envKey: envPositionQueueSize, envVal: "-10"},
 		{name: "zero push timeout", envKey: envPushRequestTimeout, envVal: "0s"},
 		{name: "negative push timeout", envKey: envPushRequestTimeout, envVal: "-100ms"},
-		{name: "invalid push url", envKey: envPushHTTPURL, envVal: "not-a-url"},
-		{name: "relative push url", envKey: envPushHTTPURL, envVal: "/push"},
-		{name: "unsupported push url scheme", envKey: envPushHTTPURL, envVal: "ftp://localhost:8090"},
-		{name: "push url without host", envKey: envPushHTTPURL, envVal: "http://"},
-		{name: "missing push url", envKey: envPushHTTPURL, envVal: ""},
+		{name: "missing push grpc addr", envKey: envPushGRPCAddr, envVal: ""},
 	}
 
 	for _, tt := range tests {

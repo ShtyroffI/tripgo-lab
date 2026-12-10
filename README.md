@@ -17,13 +17,12 @@
 - миграции `00003_add_trip_positions.sql` (колонка `last_position_at` и таблица
   `trip_positions`) и `00004_create_trips_stale_idx.sql` (частичный индекс
   `trips_active_stale_idx` через `CREATE INDEX CONCURRENTLY` без транзакции);
-- HTTP-клиент Push Service (`internal/gateway/push`) с изолированным
-  транспортом, `otelhttp`, таймаутом `PUSH_REQUEST_TIMEOUT` и одной попыткой без
-  ретраев;
+- клиент Push Service (`internal/gateway/push`): в ЛР3 был HTTP, в ЛР4
+  переведён на gRPC (см. «Push Service по gRPC»);
 - фоновый сканер и пул воркеров (`internal/worker/positions`) с буферизованной
   очередью, дедупликацией и отменой через `inFlight` с токеном поколения
   (подробности в разделе «Опрос устаревших поездок»);
-- телеметрия ЛР3: 6 новых метрик, клиентский спан `POST /api/v1/push`,
+- телеметрия ЛР3: 6 новых метрик, клиентский спан вызова Push Service,
   связь спанов `positions.scan` → `positions.request`;
 - unit-тесты на новые компоненты (включая `goleak` в `internal/worker/positions`)
   и интеграционные тесты репозитория (включая `EXPLAIN` для
@@ -140,7 +139,7 @@ PostgreSQL 16 в контейнере (`testcontainers-go`) и накатыва�
 | координата на несуществующую/завершённую поездку | `usecase/trip/addposition`: `TestUsecase_Add_TripNotFound`, `TestUsecase_Add_TripCompleted`; `http/trip/addposition`: `TestHandler_CreateTripPosition_UsecaseErrors`, `TestHandler_CreateTripPosition_InvalidBody_400InvalidRequest` |
 | список координат поездки | `usecase/trip/listpositions`: `TestUsecase_List_Success`, `TestUsecase_List_TripNotFound`, `TestUsecase_List_RepositoryError`; `http/trip/listpositions`: `TestHandler_ListTripPositions_Empty`, `TestHandler_ListTripPositions_NonEmpty`, `TestHandler_ListTripPositions_Errors` |
 | выборка устаревших поездок и индекс | `TestFindStaleActiveFiltersAndOrdersByOldest`, `TestFindStaleActiveUsesIndex` |
-| клиент Push Service и конфиг ЛР3 | `gateway/push`: `TestRequestPosition_Accepted`, `TestRequestPosition_BadRequest`, `TestRequestPosition_TooManyRequestsWithRetryAfter`, `TestRequestPosition_ServiceUnavailableSingleAttempt`, `TestRequestPosition_TransportErrors`, `TestRequestPosition_TracingAndContextPropagation`, `TestClient_Close`; `config`: `TestLoadInvalidPositionAndPush` |
+| gRPC-клиент Push Service (`bufconn`) и конфиг | `gateway/push`: `TestRequestPosition_Success`, `TestRequestPosition_ErrorCodes` (`Unavailable`, `ResourceExhausted`, `InvalidArgument`), `TestRequestPosition_Timeout`, `TestRequestPosition_TracePropagation`, `TestRequestPosition_DurationMetric`, `TestClient_Close`; `config`: `TestLoadInvalidPositionAndPush` |
 | фоновый пул опроса, дедупликация, переполнение очереди, остановка и отсутствие утечек горутин (`goleak`) | `worker/positions`: `TestMain` (`goleak.VerifyTestMain`), `TestPool_Deduplication`, `TestPool_CancelBeforeWorkerReadsQueue`, `TestPool_CancelAndReenqueueDoesNotReviveOldJob`, `TestPool_QueueOverflowDropsWithoutBlockingScanner`, `TestPool_FixedWorkerPoolConcurrency`, `TestPool_GracefulShutdownDrainsQueue`, `TestPool_ForcedShutdownOnCancelledContext`, `TestPool_SpanLinkAndRootSpan`, `TestPool_DefaultRealTickerNoLeak` |
 
 Покрытие `internal/domain` и `internal/usecase`: 100%.
@@ -164,7 +163,7 @@ internal/
     domainerror/         ошибка → problem+json, одно место
     middleware/          Recover, Tracing, Logging, Metrics
     response/            запись JSON и перевод поездки/координат в тип контракта
-  gateway/push/          HTTP-клиент Push Service (POST /api/v1/push, otelhttp)
+  gateway/push/          gRPC-клиент Push Service (PushService/SendPush, otelgrpc)
   worker/positions/      фоновый сканер устаревших поездок и пул воркеров
   repository/trip/       SQL на squirrel + pgx
   infra/
@@ -349,7 +348,7 @@ gRPC обрывается через `Stop`. Только после остан�
 сканер (tick POSITION_CHECK_INTERVAL)
   │  FindStaleActive(POSITION_STALE_AFTER)
   ▼
-inFlight[tripID] = token ──► очередь (chan job, POSITION_QUEUE_SIZE) ──► воркеры (POSITION_WORKERS) ──► Push Service (POST /api/v1/push)
+inFlight[tripID] = token ──► очередь (chan job, POSITION_QUEUE_SIZE) ──► воркеры (POSITION_WORKERS) ──► Push Service (gRPC SendPush)
   ▲                                                                                                        (таймаут PUSH_REQUEST_TIMEOUT)
   │  Cancel(tripID) удаляет запись из inFlight
 POST /api/v1/trips/{tripId}/positions (usecase addposition)
@@ -363,9 +362,39 @@ POST /api/v1/trips/{tripId}/positions (usecase addposition)
 | `POSITION_STALE_AFTER` | порог устаревания `COALESCE(last_position_at, started_at)` | `> 0` |
 | `POSITION_WORKERS` | количество горутин-воркеров | `>= 1` |
 | `POSITION_QUEUE_SIZE` | ёмкость буферизованной очереди задач | `>= 1` |
-| `PUSH_HTTP_URL` | базовый URL Push Service (`POST /api/v1/push`) | `http`/`https` URL с хостом |
+| `PUSH_GRPC_ADDR` | адрес gRPC Push Service, `host:port` | не пустой |
 | `PUSH_ADMIN_URL` | админ-URL мок-сервера Push Service (в `.env` для окружения `tripgoctl`; сам сервис не читает) | — |
-| `PUSH_REQUEST_TIMEOUT` | таймаут одного HTTP-запроса в Push Service | `> 0` |
+| `PUSH_REQUEST_TIMEOUT` | таймаут одного gRPC-вызова Push Service | `> 0` |
+
+### Push Service по gRPC
+
+С ЛР4 `internal/gateway/push` ходит в Push Service по gRPC
+(`tripgo.push.v1.PushService/SendPush`), адрес берётся из `PUSH_GRPC_ADDR`.
+Интерфейс `pushSender.RequestPosition(ctx, tripID, driverID)` остался прежним,
+поэтому `internal/usecase` и `internal/worker` не менялись
+(`git diff -- internal/usecase internal/worker` пуст).
+
+- Соединение создаётся один раз в `container` через `grpc.NewClient` и
+  переиспользуется всеми воркерами, закрывается в `Container.Close`.
+- На каждый вызов `context.WithTimeout(PUSH_REQUEST_TIMEOUT)`, ровно одна попытка
+  без ретраев: политикой повторов управляет вызывающий слой.
+- Запрос: `request_id` (новый UUID), `recipient_id` (водитель),
+  `kind=PUSH_KIND_REQUEST_POSITION`, `data{trip_id}`.
+- Успех (`OK`) возвращает `nil`. Любой другой исход возвращается как
+  `*push.Error{Code, Msg}` с исходной ошибкой gRPC внутри (`Unwrap`). Код входит
+  в текст ошибки, который воркер пишет в Warn-лог, поэтому `Unavailable`,
+  `DeadlineExceeded` и `ResourceExhausted` различаются в логе. Клиентские ошибки
+  (`InvalidArgument`) тоже приходят как `*push.Error` с соответствующим кодом.
+- Метрика `rpc.client.duration` (секунды; `rpc.system`, `rpc.service`,
+  `rpc.method`, `rpc.grpc.status_code`) пишется клиентским перехватчиком внутри
+  гейтвея, потому что метрики воркера менять нельзя. Метрики самого `otelgrpc`
+  отключены, как и у сервера.
+- Трассировка: `otelgrpc.NewClientHandler`, W3C `traceparent` уходит в метаданных.
+
+**Почему HTTP-реализацию удалили.** Две реализации одного гейтвея, выбираемые по
+env, удваивают код, тесты и конфиг (отдельный URL) ради транспорта, который в
+сервисе больше не нужен. Интерфейс потребителя узкий, так что при необходимости
+вернуть HTTP можно из истории git, не трогая воркер.
 
 ### Очередь, дедупликация и отмена
 
@@ -397,10 +426,10 @@ POST /api/v1/trips/{tripId}/positions (usecase addposition)
 2. Остановка сканера (`scannerCancel` + ожидание `scannerWg`) и закрытие
    `queue`.
 3. Доработка оставшихся задач в очереди воркерами (`workersWg`). При истечении
-   `ctx` отменяется `workersCancel`, обрывая активные HTTP-запросы.
+   `ctx` отменяется `workersCancel`, обрывая активные запросы к Push Service.
 4. `telemetry.Shutdown(ctx)` — дозапись накопленных трейсов и последний сбор
    метрик (`tripgo.trips.active` ходит в БД).
-5. `pushClient.Close()` — закрытие idle-соединений HTTP-клиента Push Service.
+5. `pushClient.Close()` — закрытие gRPC-соединения с Push Service.
 6. `pool.Close()` — закрытие пула PostgreSQL.
 
 Отсутствие утечек горутин во всех режимах работы и остановки проверяет
@@ -437,8 +466,9 @@ Prometheus, ни Jaeger, только OpenTelemetry. Ссылки на инте�
 - Фоновый опрос: спан сканера `positions.scan` и корневой спан воркера
   `positions.request` связаны через `SpanLink` (`positions.scan` →
   `positions.request`), чтобы трейс сканирования не держался открытым на время
-  выполнения очереди. Внутри `positions.request` транспорт `otelhttp` создаёт
-  клиентский спан `POST /api/v1/push` и прокидывает `traceparent` в Push Service.
+  выполнения очереди. Внутри `positions.request` stats-хендлер `otelgrpc` создаёт
+  клиентский спан вызова `tripgo.push.v1.PushService/SendPush` и прокидывает
+  `traceparent` в метаданных gRPC.
 - Ошибка помечает спан `codes.Error` и пишет `error.type`: для ответа 5xx код
   статуса, для ошибки БД код SQLSTATE (например, `23505` у занятого водителя).
 - Сэмплирование задаёт `OTEL_TRACES_SAMPLER`.
@@ -450,6 +480,7 @@ Prometheus, ни Jaeger, только OpenTelemetry. Ссылки на инте�
 | `http.server.request.duration` | histogram, с | `http.request.method`, `http.route`, `http.response.status_code` |
 | `http.server.active_requests` | up-down counter | `http.request.method`, `http.route` |
 | `rpc.server.duration` | histogram, с | `rpc.system`, `rpc.service`, `rpc.method`, `rpc.grpc.status_code` |
+| `rpc.client.duration` | histogram, с | `rpc.system`, `rpc.service`, `rpc.method`, `rpc.grpc.status_code` |
 | `db.client.operation.duration` | histogram, с | `db.operation.name`, `db.collection.name`, `error.type` |
 | `tripgo.trips.created` | counter | — |
 | `tripgo.trips.completed` | counter | — |
@@ -542,7 +573,7 @@ curl -sS -i localhost:8080/ready
 | `OTEL_TRACES_SAMPLER` | сэмплер трейсов, например `parentbased_always_on` |
 | `POSITION_CHECK_INTERVAL`, `POSITION_STALE_AFTER` | период сканера и порог устаревания координат |
 | `POSITION_WORKERS`, `POSITION_QUEUE_SIZE` | число воркеров и размер очереди опроса |
-| `PUSH_HTTP_URL`, `PUSH_REQUEST_TIMEOUT` | адрес Push Service и таймаут одного запроса (см. «Опрос устаревших поездок») |
+| `PUSH_REQUEST_TIMEOUT` | таймаут одного вызова Push Service (см. «Опрос устаревших поездок») |
 | `PUSH_ADMIN_URL` | админ-URL мок-сервера Push Service в `.env` (сервис не читает) |
 | `PUSH_GRPC_ADDR` | адрес gRPC Push Service, `host:port` |
 | `BROKER_BROKERS` | адреса брокеров через запятую, например `localhost:24092`; пробелы вокруг адресов обрезаются, пустой элемент списка ошибка |
@@ -698,7 +729,7 @@ usecase не зависит от OpenTelemetry, а в тестах мок про
 
 **Остановка.** По сигналу: `http.Server.Shutdown` (перестаём принимать
 запросы, ждём текущие), затем остановка сканера и доработка очереди воркерами,
-затем отправка оставшейся телеметрии, затем закрытие HTTP-клиента Push Service
+затем отправка оставшейся телеметрии, затем закрытие gRPC-соединения с Push Service
 и пула БД. Телеметрия раньше пула, потому что последний сбор метрик ходит в бд
 за `tripgo.trips.active`. Общий бюджет `SHUTDOWN_TIMEOUT`.
 

@@ -120,12 +120,16 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 		return nil, nil, nil, nil, err
 	}
 
-	pushClient := push.New(push.Config{
-		BaseURL:        cfg.PushHTTPURL,
+	pushClient, err := push.New(push.Config{
+		Addr:           cfg.PushGRPCAddr,
 		Timeout:        cfg.PushRequestTimeout,
 		TracerProvider: tel.TracerProvider,
+		MeterProvider:  tel.MeterProvider,
 		Propagator:     tel.Propagator,
 	})
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 
 	posPool := positions.New(trips, pushClient, posMetrics, log, positions.Config{
 		CheckInterval:  cfg.PositionCheckInterval,
@@ -144,7 +148,7 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 
 	httpMetrics, err := middleware.Metrics(tel.MeterProvider)
 	if err != nil {
-		pushClient.Close()
+		_ = pushClient.Close()
 		return nil, nil, nil, nil, err
 	}
 
@@ -167,7 +171,7 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 		create: createUC, get: getUC, finish: finishUC, addPos: addPosUC, listPos: listPosUC,
 	})
 	if err != nil {
-		pushClient.Close()
+		_ = pushClient.Close()
 		return nil, nil, nil, nil, err
 	}
 
@@ -215,7 +219,7 @@ func (c *Container) Start(ctx context.Context) {
 
 // Close освобождает ресурсы после остановки HTTP-сервера:
 // сначала останавливает сканер и воркеров, затем дописывает телеметрию
-// (последний сбор метрик ходит в бд), закрывает HTTP-клиент Push Service и пул бд.
+// (последний сбор метрик ходит в бд), закрывает gRPC-соединение с Push Service и пул бд.
 // Телеметрия не критичная зависимость: если коллектор недоступен,
 // остаток данных теряется, это Warn, а не ошибка остановки
 func (c *Container) Close(ctx context.Context) {
@@ -225,6 +229,8 @@ func (c *Container) Close(ctx context.Context) {
 	if err := c.telemetry.Shutdown(ctx); err != nil {
 		c.Log.Warn("telemetry shutdown failed, unsent data dropped", "error", err)
 	}
-	c.pushClient.Close()
+	if err := c.pushClient.Close(); err != nil {
+		c.Log.Warn("push grpc client close failed", "error", err)
+	}
 	c.pool.Close()
 }
