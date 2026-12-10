@@ -237,20 +237,92 @@ container ──► всё (единственное место сборки)  �
 хендлеров и сервера. DI-фреймворка нет, глобальных синглтонов нет: логгер,
 провайдеры телеметрии и пул передаются аргументами конструкторов.
 
-### Второй транспорт в работе 4
+### gRPC-транспорт
 
-В работе 4 появится gRPC. Домен, usecase и репозиторий не меняются. Добавится:
+Второй транспорт работает рядом с HTTP на `GRPC_ADDR` (в окружении `:9091`).
+Домен, usecase и репозиторий общие: `container` создаёт один набор usecase и
+отдаёт его обоим серверам. gRPC-слой только разбирает protobuf, зовёт usecase
+и переводит ошибку в код.
 
-- `internal/grpc/trip/{create,get,finish}`: свои хендлеры, каждый объявит в
-  `contract.go` тот же узкий интерфейс usecase и переведёт protobuf в
-  `model.CreateTripInput`;
-- `internal/grpc/domainerror`: свой маппинг доменных ошибок в gRPC-коды
-  (`ErrTripNotFound` → `NOT_FOUND` и т.д.), тоже в одном месте;
-- в `container`: создание gRPC-сервера из тех же экземпляров usecase, в
-  `main`: его запуск и остановка.
+Раскладка:
 
-Именно поэтому usecase не принимает типы `api` и не знает про HTTP-коды: иначе
-второй транспорт пришлось бы встраивать в бизнес-логику.
+- `internal/grpc/trip/{create,get,finish,addposition,listpositions}`: ручки,
+  каждая со своим узким интерфейсом usecase в `contract.go`;
+- `internal/grpc/convert`: protobuf ↔ модель (UUID, `Timestamp`, статус);
+- `internal/grpc/grpcerror`: единственный `switch` «ошибка → код gRPC»;
+- `internal/grpc/interceptor`: `Recover`, `Tracing`, `Logging`, `Metrics`;
+- `internal/grpc/server`: адаптер `tripv1.TripServiceServer`, health,
+  reflection, запуск и остановка.
+
+**Методы** (сервис `tripgo.trip.v1.TripService`): `CreateTrip`, `GetTrip`,
+`FinishTrip`, `AddPosition`, `ListPositions`. Те же операции, что и в HTTP;
+фильтров у `ListPositions` нет, как и в HTTP-контракте.
+
+**Вызов через grpcurl** (reflection включён, `.proto` не нужен):
+
+```bash
+grpcurl -plaintext localhost:9091 list
+grpcurl -plaintext localhost:9091 describe tripgo.trip.v1.CreateTripRequest
+grpcurl -plaintext localhost:9091 grpc.health.v1.Health/Check
+
+grpcurl -plaintext -d '{
+  "user_id": "5cb72c04-7650-45c9-a79b-bcdba0631e0c",
+  "driver_id": "a3c2e8f4-1b6d-4c3a-9e5f-0d7b8a1c2e34",
+  "start_point": {"latitude": 55.75, "longitude": 37.61},
+  "end_point": {"latitude": 55.80, "longitude": 37.70},
+  "price": 1500
+}' localhost:9091 tripgo.trip.v1.TripService/CreateTrip
+
+grpcurl -plaintext -d '{"trip_id": "<id>"}' localhost:9091 tripgo.trip.v1.TripService/GetTrip
+grpcurl -plaintext -d '{"trip_id": "<id>", "coordinates": {"latitude": 55.76, "longitude": 37.62}, "recorded_at": "2026-12-10T19:00:00Z"}' \
+  localhost:9091 tripgo.trip.v1.TripService/AddPosition
+grpcurl -plaintext -d '{"trip_id": "<id>"}' localhost:9091 tripgo.trip.v1.TripService/ListPositions
+grpcurl -plaintext -d '{"trip_id": "<id>"}' localhost:9091 tripgo.trip.v1.TripService/FinishTrip
+```
+
+**Ошибки → коды gRPC** (одно место, `internal/grpc/grpcerror`):
+
+| Ошибка | Код |
+|---|---|
+| `*trip.ValidationError`, ошибка разбора запроса (не UUID, нет вложенного сообщения) | `InvalidArgument` |
+| `ErrTripNotFound` | `NotFound` |
+| `ErrTripCompleted` | `FailedPrecondition` |
+| `ErrDriverBusy` | `AlreadyExists` |
+| всё остальное, в том числе паника | `Internal` без деталей, подробности в логе |
+
+**Interceptor'ы.** Порядок такой же, как у HTTP: Recover → Tracing → Logging →
+Metrics → ручка.
+
+- `Tracing` это stats-хендлер `otelgrpc` (`grpc.StatsHandler`). Он срабатывает
+  до перехватчиков и кладёт спан в `ctx`, поэтому остальные видят его снаружи
+  и внутри цепочки: записи `Recover` и `Logging` получают `trace_id` и
+  `span_id`, а паника, превращённая в `Internal`, помечает спан ошибкой. Имя
+  спана `tripgo.trip.v1.TripService/CreateTrip`, контекст трейса приходит в
+  метаданных (W3C TraceContext). Метрики `otelgrpc` выключены (как у
+  `otelhttp`): гистограмму пишет `Metrics`.
+- `Recover` превращает панику в `Internal "internal error"`, пишет значение и
+  стектрейс в лог один раз, процесс не падает.
+- `Logging`: одна запись `rpc handled` на вызов (`rpc.service`, `rpc.method`,
+  `rpc.grpc.status_code`, `grpc_code`, `duration_ms`). `Error` для `Internal`,
+  `Unknown`, `DataLoss`, остальное `Info`, как 4xx в HTTP.
+- `Metrics`: `rpc.server.duration` (см. Observability).
+
+Перехватчики unary: у сервиса стримов нет. Reflection работает по стриму и
+мимо них проходит (спан для него создаёт stats-хендлер), а unary-вызов
+`Health/Check` проходит всю цепочку и попадает в лог и метрику, как `/health`
+в HTTP.
+
+**Health и reflection.** Зарегистрирован `grpc.health.v1.Health`: статус
+`SERVING` для `""` и `tripgo.trip.v1.TripService` выставляется при старте,
+при остановке `NOT_SERVING` ставится до `GracefulStop`. Reflection включён
+через `reflection.Register`.
+
+**Запуск и остановка.** `main` запускает HTTP и gRPC в отдельных горутинах;
+если любой из них упал (например, занят порт), останавливается весь сервис.
+По сигналу параллельно идут `http.Server.Shutdown` и gRPC `Shutdown` (health
+`NOT_SERVING`, затем `GracefulStop`); если бюджет `SHUTDOWN_TIMEOUT` кончился,
+gRPC обрывается через `Stop`. Только после остановки обоих транспортов
+выполняется `container.Close` (воркеры, телеметрия, пул).
 
 ### Отступления от раскладки из задания
 
@@ -318,8 +390,10 @@ POST /api/v1/trips/{tripId}/positions (usecase addposition)
 По сигналу `SIGINT` / `SIGTERM` остановка идёт в следующем порядке (общий
 бюджет `SHUTDOWN_TIMEOUT`):
 
-1. `http.Server.Shutdown(ctx)` — перестаём принимать новые запросы и ждём
-   текущие (включая `POST .../positions`, которые могут вызывать `Cancel`).
+1. `http.Server.Shutdown(ctx)` и gRPC `Shutdown(ctx)` (health `NOT_SERVING`,
+   `GracefulStop`, по истечении бюджета `Stop`) идут параллельно: перестаём
+   принимать новые запросы и ждём текущие (включая `POST .../positions`,
+   которые могут вызывать `Cancel`).
 2. Остановка сканера (`scannerCancel` + ожидание `scannerWg`) и закрытие
    `queue`.
 3. Доработка оставшихся задач в очереди воркерами (`workersWg`). При истечении
@@ -375,6 +449,7 @@ Prometheus, ни Jaeger, только OpenTelemetry. Ссылки на инте�
 |---|---|---|
 | `http.server.request.duration` | histogram, с | `http.request.method`, `http.route`, `http.response.status_code` |
 | `http.server.active_requests` | up-down counter | `http.request.method`, `http.route` |
+| `rpc.server.duration` | histogram, с | `rpc.system`, `rpc.service`, `rpc.method`, `rpc.grpc.status_code` |
 | `db.client.operation.duration` | histogram, с | `db.operation.name`, `db.collection.name`, `error.type` |
 | `tripgo.trips.created` | counter | — |
 | `tripgo.trips.completed` | counter | — |

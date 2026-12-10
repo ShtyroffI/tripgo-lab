@@ -12,9 +12,17 @@ import (
 	"os"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
 
 	"github.com/ShtyroffI/tripgo-lab/internal/config"
 	"github.com/ShtyroffI/tripgo-lab/internal/gateway/push"
+	"github.com/ShtyroffI/tripgo-lab/internal/grpc/interceptor"
+	grpcserver "github.com/ShtyroffI/tripgo-lab/internal/grpc/server"
+	grpcaddpos "github.com/ShtyroffI/tripgo-lab/internal/grpc/trip/addposition"
+	grpccreate "github.com/ShtyroffI/tripgo-lab/internal/grpc/trip/create"
+	grpcfinish "github.com/ShtyroffI/tripgo-lab/internal/grpc/trip/finish"
+	grpcget "github.com/ShtyroffI/tripgo-lab/internal/grpc/trip/get"
+	grpclistpos "github.com/ShtyroffI/tripgo-lab/internal/grpc/trip/listpositions"
 	"github.com/ShtyroffI/tripgo-lab/internal/http/middleware"
 	"github.com/ShtyroffI/tripgo-lab/internal/http/server"
 	"github.com/ShtyroffI/tripgo-lab/internal/http/service"
@@ -38,6 +46,8 @@ import (
 type Container struct {
 	Log    *slog.Logger
 	Server *http.Server
+	// GRPCServer: второй транспорт поверх тех же usecase
+	GRPCServer *grpcserver.Server
 
 	telemetry  *telemetry.Telemetry
 	pool       *pgxpool.Pool
@@ -79,7 +89,7 @@ func build(ctx context.Context, cfg config.Config, log *slog.Logger, tel *teleme
 		return nil, err
 	}
 
-	srv, posPool, pushClient, err := buildServer(cfg, log, tel, pool)
+	srv, grpcSrv, posPool, pushClient, err := buildServer(cfg, log, tel, pool)
 	if err != nil {
 		pool.Close()
 		return nil, err
@@ -88,6 +98,7 @@ func build(ctx context.Context, cfg config.Config, log *slog.Logger, tel *teleme
 	return &Container{
 		Log:        log,
 		Server:     srv,
+		GRPCServer: grpcSrv,
 		telemetry:  tel,
 		pool:       pool,
 		positions:  posPool,
@@ -95,18 +106,18 @@ func build(ctx context.Context, cfg config.Config, log *slog.Logger, tel *teleme
 	}, nil
 }
 
-func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, pool *pgxpool.Pool) (*http.Server, *positions.Pool, *push.Client, error) {
+func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, pool *pgxpool.Pool) (*http.Server, *grpcserver.Server, *positions.Pool, *push.Client, error) {
 	txManager := transaction.New(pool)
 	trips := triprepo.New(txManager, cfg.DatabaseQueryTimeout)
 
 	tripMetrics, err := telemetry.NewTripMetrics(tel.MeterProvider, trips)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	posMetrics, err := telemetry.NewPositionMetrics(tel.MeterProvider)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	pushClient := push.New(push.Config{
@@ -134,7 +145,7 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 	httpMetrics, err := middleware.Metrics(tel.MeterProvider)
 	if err != nil {
 		pushClient.Close()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	srv := server.New(cfg.HTTPAddr, server.Handlers{
@@ -152,7 +163,49 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 		httpMetrics,
 	)
 
-	return srv, posPool, pushClient, nil
+	grpcSrv, err := buildGRPCServer(cfg, log, tel, grpcUseCases{
+		create: createUC, get: getUC, finish: finishUC, addPos: addPosUC, listPos: listPosUC,
+	})
+	if err != nil {
+		pushClient.Close()
+		return nil, nil, nil, nil, err
+	}
+
+	return srv, grpcSrv, posPool, pushClient, nil
+}
+
+// grpcUseCases: те же экземпляры usecase, что и у HTTP
+type grpcUseCases struct {
+	create  *create.Usecase
+	get     *get.Usecase
+	finish  *finish.Usecase
+	addPos  *addposition.Usecase
+	listPos *listpositions.Usecase
+}
+
+func buildGRPCServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, uc grpcUseCases) (*grpcserver.Server, error) {
+	rpcMetrics, err := interceptor.Metrics(tel.MeterProvider)
+	if err != nil {
+		return nil, err
+	}
+
+	return grpcserver.New(cfg.GRPCAddr, grpcserver.Handlers{
+		Create:        grpccreate.New(uc.create, log),
+		Get:           grpcget.New(uc.get, log),
+		Finish:        grpcfinish.New(uc.finish, log),
+		AddPosition:   grpcaddpos.New(uc.addPos, log),
+		ListPositions: grpclistpos.New(uc.listPos, log),
+	},
+		// Tracing: stats-хендлер, он срабатывает раньше перехватчиков и
+		// кладёт спан в ctx, поэтому Recover и Logging пишут trace_id
+		interceptor.Tracing(tel.TracerProvider, tel.Propagator),
+		// Порядок фиксирован заданием: Recover → Tracing → Logging → Metrics
+		grpc.ChainUnaryInterceptor(
+			interceptor.Recover(log),
+			interceptor.Logging(log),
+			rpcMetrics,
+		),
+	), nil
 }
 
 // Start запускает фоновый сканер устаревших координат и пул воркеров
