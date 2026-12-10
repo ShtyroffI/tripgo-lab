@@ -7,7 +7,7 @@ export
 # Пакеты, по которым считаем обязательное покрытие (не ниже 50%)
 CORE_PKGS_RE := /internal/(domain|usecase)/
 # Пакеты с интеграционными тестами (тег integration, нужен Docker)
-INTEGRATION_PKGS := ./internal/repository/... ./internal/infra/kafka/...
+INTEGRATION_PKGS := ./internal/repository/... ./internal/infra/kafka/... ./internal/e2e/...
 
 # gRPC: исходные proto, каталог результата и пути Go-пакетов (флаг M).
 # push.proto из contracts/ не правим, поэтому его go_package задаём через M
@@ -61,6 +61,6 @@ test:
 	@echo "Покрытие, domain + usecase:"
 	@go tool cover -func=coverage.core.out | tail -1
 
-# Только интеграционные тесты: репозиторий (PostgreSQL) и producer (Redpanda)
+# Только интеграционные тесты: репозиторий (PostgreSQL), kafka (Redpanda) и сквозной e2e
 test-integration:
 	go test -race -tags integration $(INTEGRATION_PKGS)

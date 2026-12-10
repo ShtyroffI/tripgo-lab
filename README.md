@@ -105,7 +105,7 @@ tripgoctl environment stop
 | `make generate` | вся кодогенерация: `api/api.gen.go` из OpenAPI, gRPC-код из proto в `internal/generated` (нужен `protoc`) и моки `mocks_test.go` (`go generate`) |
 | `make lint` | `golangci-lint run ./...` с конфигом `.golangci.yml` |
 | `make test` | unit-тесты с `-race` (без Docker); в конце печатает общее покрытие и покрытие `domain` + `usecase` |
-| `make test-integration` | интеграционные тесты репозитория (PostgreSQL) и producer событий (Redpanda), нужен Docker |
+| `make test-integration` | интеграционные тесты: репозиторий (PostgreSQL), producer и consumer (Redpanda) и сквозной e2e «команда в Redpanda → поездка в PostgreSQL»; нужен Docker |
 
 ## Тесты
 
@@ -113,9 +113,10 @@ tripgoctl environment stop
 без Docker и PostgreSQL, а в конце печатает общее покрытие и покрытие `domain` + `usecase`.
 
 Интеграционные тесты помечены `//go:build integration` и лежат в
-`internal/repository/trip/*_integration_test.go` и `internal/infra/kafka/*_integration_test.go`.
+`internal/repository/trip/*_integration_test.go`, `internal/infra/kafka/*_integration_test.go` и
+`internal/e2e/*_integration_test.go`.
 Их запускает `make test-integration`
-(`go test -race -tags integration ./internal/repository/... ./internal/infra/kafka/...`).
+(`go test -race -tags integration ./internal/repository/... ./internal/infra/kafka/... ./internal/e2e/...`).
 Для этого нужен запущенный Docker, `tripgoctl` не нужен: интеграционные тесты сами поднимают
 PostgreSQL 16 и Redpanda в контейнерах (`testcontainers-go`) и накатывают на PostgreSQL
 миграции из `migrations/`. Первый запуск скачивает образы `postgres:16-alpine` и
@@ -143,6 +144,17 @@ PostgreSQL 16 и Redpanda в контейнерах (`testcontainers-go`) и н�
 | выборка устаревших поездок и индекс | `TestFindStaleActiveFiltersAndOrdersByOldest`, `TestFindStaleActiveUsesIndex` |
 | gRPC-клиент Push Service (`bufconn`) и конфиг | `gateway/push`: `TestRequestPosition_Success`, `TestRequestPosition_ErrorCodes` (`Unavailable`, `ResourceExhausted`, `InvalidArgument`), `TestRequestPosition_Timeout`, `TestRequestPosition_TracePropagation`, `TestRequestPosition_DurationMetric`, `TestClient_Close`; `config`: `TestLoadInvalidPositionAndPush` |
 | фоновый пул опроса, дедупликация, переполнение очереди, остановка и отсутствие утечек горутин (`goleak`) | `worker/positions`: `TestMain` (`goleak.VerifyTestMain`), `TestPool_Deduplication`, `TestPool_CancelBeforeWorkerReadsQueue`, `TestPool_CancelAndReenqueueDoesNotReviveOldJob`, `TestPool_QueueOverflowDropsWithoutBlockingScanner`, `TestPool_FixedWorkerPoolConcurrency`, `TestPool_GracefulShutdownDrainsQueue`, `TestPool_ForcedShutdownOnCancelledContext`, `TestPool_SpanLinkAndRootSpan`, `TestPool_DefaultRealTickerNoLeak` |
+
+Сквозной тест `internal/e2e` поднимает PostgreSQL и Redpanda и собирает настоящую
+цепочку: consumer, обработчик команд, usecase `CreateFromCommand`, менеджер
+транзакций, репозиторий. Сценарии: валидная команда создаёт активную поездку и
+запись в `processed_commands` (`TestE2E_ValidCommandCreatesTrip`); повтор того же
+`command_id` поездку не дублирует (`TestE2E_DuplicateCommandCreatesOneTrip`); битый
+JSON уезжает в DLQ с заголовками `dlq.*`, следующая команда обрабатывается
+(`TestE2E_BrokenJSONGoesToDLQAndNextCommandProcessed`); новая команда для занятого
+водителя уезжает в DLQ с причиной `driver_busy`
+(`TestE2E_NewCommandForBusyDriverGoesToDLQ`). Результат ждём опросом с дедлайном
+(`require.Eventually`), в конце проверяем закоммиченные оффсеты группы.
 
 Покрытие `internal/domain` и `internal/usecase`: 100%.
 
