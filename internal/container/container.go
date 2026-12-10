@@ -10,11 +10,13 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 
 	"github.com/ShtyroffI/tripgo-lab/internal/config"
+	"github.com/ShtyroffI/tripgo-lab/internal/events/tripevents"
 	"github.com/ShtyroffI/tripgo-lab/internal/gateway/push"
 	"github.com/ShtyroffI/tripgo-lab/internal/grpc/interceptor"
 	grpcserver "github.com/ShtyroffI/tripgo-lab/internal/grpc/server"
@@ -31,6 +33,7 @@ import (
 	httpfinish "github.com/ShtyroffI/tripgo-lab/internal/http/trip/finish"
 	httpget "github.com/ShtyroffI/tripgo-lab/internal/http/trip/get"
 	httplistpos "github.com/ShtyroffI/tripgo-lab/internal/http/trip/listpositions"
+	"github.com/ShtyroffI/tripgo-lab/internal/infra/kafka"
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/postgres"
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/postgres/transaction"
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/telemetry"
@@ -43,6 +46,10 @@ import (
 	"github.com/ShtyroffI/tripgo-lab/internal/worker/positions"
 )
 
+// publishTimeout: предел одной публикации события. Она идёт внутри запроса
+// завершения поездки, поэтому брокера ждём недолго
+const publishTimeout = 3 * time.Second
+
 type Container struct {
 	Log    *slog.Logger
 	Server *http.Server
@@ -53,6 +60,7 @@ type Container struct {
 	pool       *pgxpool.Pool
 	positions  *positions.Pool
 	pushClient *push.Client
+	producer   *kafka.Producer
 }
 
 // New собирает сервис. ctx нужен для подключения к бд при старте
@@ -89,8 +97,23 @@ func build(ctx context.Context, cfg config.Config, log *slog.Logger, tel *teleme
 		return nil, err
 	}
 
-	srv, grpcSrv, posPool, pushClient, err := buildServer(cfg, log, tel, pool)
+	// Брокер лениво: недоступный Redpanda старту не мешает, публикация
+	// событий деградирует до лога и счётчика result=error
+	producer, err := kafka.New(kafka.Config{
+		Brokers:        cfg.BrokerBrokers,
+		Timeout:        publishTimeout,
+		TracerProvider: tel.TracerProvider,
+		MeterProvider:  tel.MeterProvider,
+		Propagator:     tel.Propagator,
+	})
 	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+
+	srv, grpcSrv, posPool, pushClient, err := buildServer(cfg, log, tel, pool, producer)
+	if err != nil {
+		producer.Close()
 		pool.Close()
 		return nil, err
 	}
@@ -103,10 +126,11 @@ func build(ctx context.Context, cfg config.Config, log *slog.Logger, tel *teleme
 		pool:       pool,
 		positions:  posPool,
 		pushClient: pushClient,
+		producer:   producer,
 	}, nil
 }
 
-func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, pool *pgxpool.Pool) (*http.Server, *grpcserver.Server, *positions.Pool, *push.Client, error) {
+func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, pool *pgxpool.Pool, producer *kafka.Producer) (*http.Server, *grpcserver.Server, *positions.Pool, *push.Client, error) {
 	txManager := transaction.New(pool)
 	trips := triprepo.New(txManager, cfg.DatabaseQueryTimeout)
 
@@ -119,6 +143,12 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+
+	eventMetrics, err := telemetry.NewEventMetrics(tel.MeterProvider)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	events := tripevents.NewPublisher(producer, eventMetrics, cfg.TripEventsTopic)
 
 	pushClient, err := push.New(push.Config{
 		Addr:           cfg.PushGRPCAddr,
@@ -142,7 +172,7 @@ func buildServer(cfg config.Config, log *slog.Logger, tel *telemetry.Telemetry, 
 
 	createUC := create.New(trips, txManager, tripMetrics, log)
 	getUC := get.New(trips)
-	finishUC := finish.New(trips, txManager, tripMetrics, log)
+	finishUC := finish.New(trips, txManager, events, tripMetrics, log)
 	addPosUC := addposition.New(trips, txManager, posPool, tripMetrics, log)
 	listPosUC := listpositions.New(trips)
 
@@ -217,8 +247,11 @@ func (c *Container) Start(ctx context.Context) {
 	c.positions.Start(ctx)
 }
 
-// Close освобождает ресурсы после остановки HTTP-сервера:
-// сначала останавливает сканер и воркеров, затем дописывает телеметрию
+// Close освобождает ресурсы после остановки HTTP и gRPC-серверов:
+// сначала останавливает сканер и воркеров, затем закрывает producer (дописывает
+// буфер, пока запросы уже не приходят; публикации синхронные, поэтому
+// ничего не теряется), затем дописывает телеметрию, чтобы в неё попали
+// спаны и метрики последних публикаций
 // (последний сбор метрик ходит в бд), закрывает gRPC-соединение с Push Service и пул бд.
 // Телеметрия не критичная зависимость: если коллектор недоступен,
 // остаток данных теряется, это Warn, а не ошибка остановки
@@ -226,6 +259,7 @@ func (c *Container) Close(ctx context.Context) {
 	if err := c.positions.Stop(ctx); err != nil {
 		c.Log.Warn("position worker pool shutdown timed out", "error", err)
 	}
+	c.producer.Close()
 	if err := c.telemetry.Shutdown(ctx); err != nil {
 		c.Log.Warn("telemetry shutdown failed, unsent data dropped", "error", err)
 	}

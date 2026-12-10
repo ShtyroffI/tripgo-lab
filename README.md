@@ -105,7 +105,7 @@ tripgoctl environment stop
 | `make generate` | вся кодогенерация: `api/api.gen.go` из OpenAPI, gRPC-код из proto в `internal/generated` (нужен `protoc`) и моки `mocks_test.go` (`go generate`) |
 | `make lint` | `golangci-lint run ./...` с конфигом `.golangci.yml` |
 | `make test` | unit-тесты с `-race` (без Docker); в конце печатает общее покрытие и покрытие `domain` + `usecase` |
-| `make test-integration` | интеграционные тесты репозитория (нужен Docker) |
+| `make test-integration` | интеграционные тесты репозитория (PostgreSQL) и producer событий (Redpanda), нужен Docker |
 
 ## Тесты
 
@@ -113,11 +113,13 @@ tripgoctl environment stop
 без Docker и PostgreSQL, а в конце печатает общее покрытие и покрытие `domain` + `usecase`.
 
 Интеграционные тесты помечены `//go:build integration` и лежат в
-`internal/repository/trip/*_integration_test.go`. Их запускает `make test-integration`
-(`go test -race -tags integration ./internal/repository/...`). Для этого нужен
-запущенный Docker, `tripgoctl` не нужен: интеграционные тесты сами поднимают
-PostgreSQL 16 в контейнере (`testcontainers-go`) и накатывают на него миграции из
-`migrations/`. Первый запуск скачивает образ `postgres:16-alpine`.
+`internal/repository/trip/*_integration_test.go` и `internal/infra/kafka/*_integration_test.go`.
+Их запускает `make test-integration`
+(`go test -race -tags integration ./internal/repository/... ./internal/infra/kafka/...`).
+Для этого нужен запущенный Docker, `tripgoctl` не нужен: интеграционные тесты сами поднимают
+PostgreSQL 16 и Redpanda в контейнерах (`testcontainers-go`) и накатывают на PostgreSQL
+миграции из `migrations/`. Первый запуск скачивает образы `postgres:16-alpine` и
+`docker.redpanda.com/redpandadata/redpanda:v25.2.4`.
 
 Каждый интеграционный тест создаёт свои данные с новыми UUID и удаляет их в
 `t.Cleanup`, поэтому тесты не зависят друг от друга и проходят при повторном
@@ -427,13 +429,72 @@ env, удваивают код, тесты и конфиг (отдельный U
    `queue`.
 3. Доработка оставшихся задач в очереди воркерами (`workersWg`). При истечении
    `ctx` отменяется `workersCancel`, обрывая активные запросы к Push Service.
-4. `telemetry.Shutdown(ctx)` — дозапись накопленных трейсов и последний сбор
+4. `producer.Close()` — закрытие клиента брокера. Публикации синхронные и
+   запросы уже остановлены, поэтому в буфере ничего нет; закрываем до
+   телеметрии, чтобы спаны и метрики последних публикаций попали в экспорт.
+5. `telemetry.Shutdown(ctx)` — дозапись накопленных трейсов и последний сбор
    метрик (`tripgo.trips.active` ходит в БД).
-5. `pushClient.Close()` — закрытие gRPC-соединения с Push Service.
-6. `pool.Close()` — закрытие пула PostgreSQL.
+6. `pushClient.Close()` — закрытие gRPC-соединения с Push Service.
+7. `pool.Close()` — закрытие пула PostgreSQL.
 
 Отсутствие утечек горутин во всех режимах работы и остановки проверяет
 `goleak.VerifyTestMain` в `internal/worker/positions/main_test.go`.
+
+## Публикация событий (Kafka)
+
+При завершении поездки сервис публикует `TripCompletedEvent` в Redpanda.
+Формат задаёт `contracts/events/README.md`: тело JSON (не protobuf), поэтому
+сообщение читается глазами в Redpanda Console.
+
+| Параметр | Значение |
+|---|---|
+| Топик | `TRIP_EVENTS_TOPIC`, `trip.events.v1` |
+| Ключ | `trip_id` |
+| Заголовки | `event_type=trip.completed`, `event_id` (новый UUID на событие), `content-type: application/json`, `traceparent` (W3C TraceContext) |
+| Тело | `event_id`, `event_type`, `trip_id`, `user_id`, `driver_id`, `price`, `started_at`, `finished_at`, `occurred_at`; время RFC 3339 в UTC |
+
+Раскладка по слоям:
+
+- `internal/infra/kafka`: `Producer` поверх `kgo.Client` (franz-go). Метод
+  `Publish(ctx, topic, key, headers, value)` синхронный (`ProduceSync`) с
+  таймаутом 3 с, `acks=all` и идемпотентный producer (по умолчанию в
+  franz-go). Здесь же спан `publish` (kind `PRODUCER`, `messaging.system`,
+  `messaging.destination.name`), гистограмма `messaging.publish.duration` и
+  запись `traceparent` в заголовки. Про формат сообщений пакет не знает.
+- `internal/events/tripevents`: превращает доменную `trip.Trip` в ключ,
+  заголовки и JSON, считает `tripgo.events.published`.
+- Usecase `finish` знает только интерфейс `eventPublisher` с методом
+  `PublishTripCompleted(ctx, trip.Trip)`. Публикация идёт после коммита,
+  вне `tx.Do`: брокер нельзя откатить вместе с базой.
+
+Брокер подключается лениво, при старте `Ping` не делаем: недоступный Redpanda
+не мешает запуску, как и недоступный коллектор. Событие в этом случае теряется
+и видно в логе и метрике.
+
+**Гарантия доставки: at-most-once, best effort.** Ошибка публикации пишется в
+лог уровнем `Error`, считается в `tripgo.events.published{result="error"}`, но
+поездку не откатывает: клиент получает `200`, завершение уже закоммичено. Но
+событие может потеряться:
+
+1. процесс упал между `COMMIT` и `Publish`: поездка завершена, события нет;
+2. брокер недоступен или не ответил за 3 с: `Publish` вернул ошибку, повтора
+   нет;
+3. запрос на публикацию отправлен, но подтверждение не дошло: исход неизвестен.
+
+Дубли исключены (идемпотентный producer, повторов на уровне сервиса нет), но
+повторную доставку потребитель всё равно должен отсекать по `event_id`.
+Потерю закрывает transactional outbox в лабораторной работе 5: событие
+пишется в ту же транзакцию, что и смена статуса, а отдельный воркер публикует
+его после коммита.
+
+Отмена контекста запроса публикацию не обрывает (`context.WithoutCancel`):
+клиент мог отключиться, а поездка уже завершена. Предел один, таймаут 3 с.
+Если брокер лежит, `finish` из-за этого отвечает на 3 с дольше.
+
+Как посмотреть: `rpk topic consume trip.events.v1 --num 1 --brokers "$BROKER_BROKERS"`
+или Redpanda Console (URL в `tripgoctl connect`) → Topics → `trip.events.v1` →
+Messages: там виден ключ, заголовки и JSON. Трейс с спаном `publish` лежит в
+Jaeger в одном трейсе с `POST /api/v1/trips/{tripId}/finish`.
 
 ## Observability
 
@@ -486,6 +547,8 @@ Prometheus, ни Jaeger, только OpenTelemetry. Ссылки на инте�
 | `tripgo.trips.completed` | counter | — |
 | `tripgo.trips.active` | gauge | — |
 | `tripgo.positions.saved` | counter | — |
+| `messaging.publish.duration` | histogram, с | `messaging.destination.name` |
+| `tripgo.events.published` | counter | `event_type`, `result` (`ok`, `error`); `error` значит, что событие потеряно |
 | `tripgo.stale_checks` | counter | `result` (`queued`, `duplicate`, `dropped`) |
 | `tripgo.position_requests.queue.size` | gauge | — |
 | `tripgo.position_requests.workers.active` | gauge | — |

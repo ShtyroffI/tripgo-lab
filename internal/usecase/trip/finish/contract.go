@@ -20,6 +20,12 @@ type (
 		Do(ctx context.Context, fn func(ctx context.Context) error) error
 	}
 
+	// eventPublisher: публикация события о завершении в брокер. Usecase не
+	// знает ни про Kafka, ни про формат сообщения
+	eventPublisher interface {
+		PublishTripCompleted(ctx context.Context, t trip.Trip) error
+	}
+
 	// metrics: бизнес-счётчик. Usecase не знает про OpenTelemetry, только
 	// про то, что событие надо посчитать
 	metrics interface {
