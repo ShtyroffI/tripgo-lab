@@ -87,8 +87,11 @@ func newTestConsumer(h CommandHandler, dlq DLQPublisher, m ConsumerMetrics) *Con
 		prop:   propagation.TraceContext{},
 		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		now:    func() time.Time { return time.Date(2026, 8, 24, 12, 0, 0, 0, time.UTC) },
+		slots:  make(chan struct{}, 1),
 	}
 }
+
+func noop() {}
 
 func record(offset int64, value string) *kgo.Record {
 	return &kgo.Record{
@@ -110,7 +113,7 @@ func TestProcessRecord_OKAndDuplicate_CommitWithoutDLQ(t *testing.T) {
 			dlq, m := &fakeDLQ{}, &fakeMetrics{}
 			c := newTestConsumer(&scriptedHandler{results: []tripcommands.Result{res}}, dlq, m)
 
-			assert.True(t, c.processRecord(t.Context(), record(1, "{}")))
+			assert.True(t, c.processRecord(t.Context(), record(1, "{}"), noop))
 			assert.Empty(t, dlq.sent)
 			assert.Equal(t, []string{string(res.Kind)}, m.results)
 		})
@@ -121,7 +124,7 @@ func TestProcessRecord_DLQ_PublishesAsIsWithHeaders(t *testing.T) {
 	dlq, m := &fakeDLQ{}, &fakeMetrics{}
 	c := newTestConsumer(&scriptedHandler{results: []tripcommands.Result{resDLQ}}, dlq, m)
 
-	require.True(t, c.processRecord(t.Context(), record(42, "{broken")))
+	require.True(t, c.processRecord(t.Context(), record(42, "{broken"), noop))
 
 	require.Len(t, dlq.sent, 1)
 	sent := dlq.sent[0]
@@ -140,7 +143,7 @@ func TestProcessRecord_ProcessingError_GoesToDLQAndIsHandledOnce(t *testing.T) {
 	h := &scriptedHandler{results: []tripcommands.Result{res}}
 	c := newTestConsumer(h, dlq, m)
 
-	assert.True(t, c.processRecord(t.Context(), record(1, "{}")), "оффсет можно коммитить")
+	assert.True(t, c.processRecord(t.Context(), record(1, "{}"), noop), "оффсет можно коммитить")
 
 	assert.Equal(t, 1, h.calls, "ретраев обработки нет")
 	require.Len(t, dlq.sent, 1)
@@ -153,7 +156,7 @@ func TestProcessRecord_DLQUnavailable_RetriesPublishWithoutRerunningHandler(t *t
 	h := &scriptedHandler{results: []tripcommands.Result{resDLQ}}
 	c := newTestConsumer(h, dlq, m)
 
-	assert.True(t, c.processRecord(t.Context(), record(1, "{broken")))
+	assert.True(t, c.processRecord(t.Context(), record(1, "{broken"), noop))
 
 	assert.Equal(t, 1, h.calls)
 	assert.Equal(t, 3, dlq.attempts)
@@ -168,7 +171,7 @@ func TestProcessRecord_ShutdownDuringDLQRetry_NotHandled(t *testing.T) {
 	dlq := &fakeDLQ{failures: 1 << 30, onFail: cancel}
 	c := newTestConsumer(&scriptedHandler{results: []tripcommands.Result{resDLQ}}, dlq, &fakeMetrics{})
 
-	assert.False(t, c.processRecord(ctx, record(1, "{broken")))
+	assert.False(t, c.processRecord(ctx, record(1, "{broken"), noop))
 }
 
 func TestProcessRecord_HandlerPanic_GoesToDLQ(t *testing.T) {
@@ -176,52 +179,12 @@ func TestProcessRecord_HandlerPanic_GoesToDLQ(t *testing.T) {
 	h := &scriptedHandler{results: []tripcommands.Result{resOK}, hook: func(int) { panic("boom") }}
 	c := newTestConsumer(h, dlq, m)
 
-	assert.True(t, c.processRecord(t.Context(), record(1, "{}")))
+	assert.True(t, c.processRecord(t.Context(), record(1, "{}"), noop))
 
 	assert.Equal(t, 1, h.calls)
 	require.Len(t, dlq.sent, 1)
 	assert.Contains(t, dlq.sent[0].headers, Header{Key: HeaderDLQReason, Value: tripcommands.ReasonProcessingError})
 	assert.Equal(t, []string{resultDLQ}, m.results)
-}
-
-func TestProcessPartition_ShutdownWhileDLQDown_ReturnsLastFullyHandledRecord(t *testing.T) {
-	// 10 и 11 обработаны; запись 12 уходит в DLQ, он недоступен, и сервис
-	// останавливают; 13 не трогаем
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	dlq := &fakeDLQ{failures: 1 << 30, onFail: cancel}
-	h := &scriptedHandler{results: []tripcommands.Result{resOK, resDup, resDLQ}}
-	c := newTestConsumer(h, dlq, &fakeMetrics{})
-	records := []*kgo.Record{record(10, "a"), record(11, "b"), record(12, "c"), record(13, "d")}
-
-	last := c.processPartition(ctx, records)
-
-	require.NotNil(t, last)
-	assert.Equal(t, int64(11), last.Offset)
-	assert.Equal(t, 3, h.calls, "запись 13 не должна обрабатываться")
-}
-
-func TestProcessPartition_NothingHandled_ReturnsNil(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	dlq := &fakeDLQ{failures: 1 << 30, onFail: cancel}
-	c := newTestConsumer(&scriptedHandler{results: []tripcommands.Result{resDLQ}}, dlq, &fakeMetrics{})
-
-	assert.Nil(t, c.processPartition(ctx, []*kgo.Record{record(5, "a")}))
-}
-
-func TestProcessPartition_DLQRecordDoesNotBlockNext(t *testing.T) {
-	dlq, m := &fakeDLQ{}, &fakeMetrics{}
-	h := &scriptedHandler{results: []tripcommands.Result{resOK, resDLQ, resOK}}
-	c := newTestConsumer(h, dlq, m)
-	records := []*kgo.Record{record(1, "ok"), record(2, "{broken"), record(3, "ok")}
-
-	last := c.processPartition(t.Context(), records)
-
-	require.NotNil(t, last)
-	assert.Equal(t, int64(3), last.Offset)
-	assert.Len(t, dlq.sent, 1)
-	assert.Equal(t, []string{"ok", resultDLQ, "ok"}, m.results)
 }
 
 func TestDLQHeaders(t *testing.T) {

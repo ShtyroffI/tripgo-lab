@@ -115,7 +115,7 @@ func newPipeline(t *testing.T) *pipeline {
 	return p
 }
 
-// stop останавливает consumer: он дорабатывает пачку и коммитит оффсеты.
+// stop останавливает consumer: он дорабатывает текущую запись и коммитит оффсеты.
 // Повторный вызов безопасен
 func (p *pipeline) stop(t *testing.T) {
 	t.Helper()

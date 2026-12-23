@@ -21,7 +21,7 @@ import (
 	"github.com/ShtyroffI/tripgo-lab/internal/infra/kafka"
 )
 
-// fakeHandler решает по телу сообщения: "bad" и "fail" уезжают в DLQ (с
+// fakeHandler решает по телу сообщения: badBody и "fail" уезжают в DLQ (с
 // разными причинами), остальное успешно. Все вызовы записываются
 type fakeHandler struct {
 	mu    sync.Mutex
@@ -54,7 +54,7 @@ func (h *fakeHandler) Handle(_ context.Context, msg tripcommands.Message) tripco
 
 	var res tripcommands.Result
 	switch body {
-	case "bad":
+	case badBody:
 		res = tripcommands.Result{Kind: tripcommands.KindDLQ, Reason: tripcommands.ReasonInvalidJSON, Err: fmt.Errorf("broken: %s", body)}
 	case "fail":
 		res = tripcommands.Result{Kind: tripcommands.KindDLQ, Reason: tripcommands.ReasonProcessingError, Err: fmt.Errorf("db down")}
@@ -211,11 +211,11 @@ func TestConsumer_BrokenMessageGoesToDLQAndOffsetsCommitted(t *testing.T) {
 
 	produce(t, topic,
 		[]kgo.RecordHeader{{Key: "content-type", Value: []byte("application/json")}, {Key: "traceparent", Value: []byte(traceparent)}},
-		"first", "bad", "second")
+		"first", badBody, "second")
 
 	c := startConsumer(t, kit, group, topic, dlqTopic, h, m)
 	got := awaitSeen(t, h, 3)
-	assert.Equal(t, []string{"first", "bad", "second"}, got, "сообщение после битого обработано, порядок сохранён")
+	assert.Equal(t, []string{"first", badBody, "second"}, got, "сообщение после битого обработано, порядок сохранён")
 
 	stop(t, c) // дорабатывает пачку и коммитит
 	assert.Equal(t, int64(3), committedOffset(t, group, topic))
@@ -224,7 +224,7 @@ func TestConsumer_BrokenMessageGoesToDLQAndOffsetsCommitted(t *testing.T) {
 	// DLQ: сообщение как есть + все заголовки
 	dlq := consumeAll(t, dlqTopic, 1)[0]
 	assert.Equal(t, "driver-1", string(dlq.Key))
-	assert.Equal(t, "bad", string(dlq.Value))
+	assert.Equal(t, badBody, string(dlq.Value))
 	hs := headerValues(dlq)
 	assert.Equal(t, "application/json", hs["content-type"])
 	assert.Equal(t, "invalid_json", hs["dlq.reason"])
@@ -253,7 +253,7 @@ func TestConsumer_BrokenMessageGoesToDLQAndOffsetsCommitted(t *testing.T) {
 	c2 := startConsumer(t, kit, group, topic, dlqTopic, h2, &countingMetrics{})
 	assert.Equal(t, []string{"third"}, awaitSeen(t, h2, 1))
 	stop(t, c2)
-	assert.Equal(t, 0, h2.callsFor("first")+h2.callsFor("bad")+h2.callsFor("second"), "нет повторной доставки")
+	assert.Equal(t, 0, h2.callsFor("first")+h2.callsFor(badBody)+h2.callsFor("second"), "нет повторной доставки")
 	assert.Equal(t, int64(4), committedOffset(t, group, topic))
 }
 
@@ -297,4 +297,9 @@ func TestConsumer_Lag(t *testing.T) {
 		return err == nil && ok && lag == 0
 	}, testTimeout, 20*time.Millisecond)
 	stop(t, c)
+}
+
+// Тот же сценарий, что в unit-тесте на kfake, но на настоящем Redpanda
+func TestConsumer_BlockedPartitionDoesNotStopOthers_Redpanda(t *testing.T) {
+	checkBlockedPartitionIsolated(t, newPartitionsEnv(t, []string{testBroker}, 2))
 }

@@ -18,7 +18,6 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/ShtyroffI/tripgo-lab/internal/consumer/tripcommands"
 )
@@ -34,6 +33,7 @@ const (
 	// fetchErrorPause: пауза после опроса, который вернул только ошибки
 	// (брокер недоступен), чтобы не крутить цикл вхолостую
 	fetchErrorPause = time.Second
+	fetchMaxWait    = 500 * time.Millisecond
 	// maxDLQErrorLen: потолок заголовка dlq.error в байтах
 	maxDLQErrorLen = 1024
 )
@@ -78,7 +78,8 @@ type ConsumerConfig struct {
 	Metrics ConsumerMetrics
 	Log     *slog.Logger
 
-	// MaxParallel: сколько партиций обрабатывается одновременно
+	// MaxParallel: сколько команд обрабатывается одновременно на все партиции.
+	// Ожидание DLQ в предел не входит
 	MaxParallel int
 	// InitialBackoff и MaxBackoff: пауза между повторами отправки в DLQ,
 	// когда сам DLQ недоступен; удваивается до MaxBackoff
@@ -91,9 +92,10 @@ type ConsumerConfig struct {
 	Propagator     propagation.TextMapPropagator
 }
 
-// Consumer читает топик командами в составе consumer-группы. Оффсеты
-// коммитятся вручную после обработки пачки, партиции обрабатываются
-// параллельно, записи внутри партиции строго по порядку
+// Consumer читает топик команд в составе consumer-группы. У каждой партиции
+// свой воркер (partitionWorker): записи внутри партиции идут строго по порядку,
+// оффсеты он коммитит сам, вручную и после обработки. Партиции друг друга не
+// ждут
 type Consumer struct {
 	client  *kgo.Client
 	admin   *kadm.Client
@@ -106,6 +108,15 @@ type Consumer struct {
 	done    chan struct{}
 	started bool
 	stopped atomic.Bool
+
+	// slots: общий предел одновременных обработок (MaxParallel)
+	slots chan struct{}
+	// abort закрывается, если остановка не уложилась в срок: дальше не ждём
+	abort     chan struct{}
+	abortOnce sync.Once
+
+	workersMu sync.Mutex
+	workers   map[int32]*partitionWorker
 }
 
 // NewConsumer создаёт consumer. Подключение к брокеру ленивое: недоступный
@@ -135,6 +146,18 @@ func NewConsumer(cfg ConsumerConfig) (*Consumer, error) {
 		prop = propagation.TraceContext{}
 	}
 
+	c := &Consumer{
+		cfg:     cfg,
+		tracer:  tp.Tracer(meterName),
+		prop:    prop,
+		log:     cfg.Log,
+		now:     time.Now,
+		done:    make(chan struct{}),
+		slots:   make(chan struct{}, cfg.MaxParallel),
+		abort:   make(chan struct{}),
+		workers: make(map[int32]*partitionWorker),
+	}
+
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.ConsumerGroup(cfg.Group),
@@ -142,24 +165,22 @@ func NewConsumer(cfg ConsumerConfig) (*Consumer, error) {
 		// Оффсеты коммитим сами и только после обработки: автокоммит мог бы
 		// зафиксировать запись, которую мы ещё не обработали
 		kgo.DisableAutoCommit(),
-		// Пока пачка обрабатывается, ребалансировка ждёт AllowRebalance:
-		// иначе партицию могут отдать другому consumer'у посреди пачки
+		// Снятая с паузы партиция попадает только в следующий запрос к брокеру,
+		// а текущий может ждать данных всё это время (у kgo по умолчанию 5 с)
+		kgo.FetchMaxWait(fetchMaxWait),
+		// Ребалансировка ждёт, пока пачка раздаётся воркерам, поэтому воркер не
+		// появится у партиции, которую уже отобрали. Обработку она не ждёт
 		kgo.BlockRebalanceOnPoll(),
+		kgo.OnPartitionsRevoked(c.onPartitionsGone),
+		kgo.OnPartitionsLost(c.onPartitionsGone),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka consumer client: %w", err)
 	}
 
-	return &Consumer{
-		client: client,
-		admin:  kadm.NewClient(client),
-		cfg:    cfg,
-		tracer: tp.Tracer(meterName),
-		prop:   prop,
-		log:    cfg.Log,
-		now:    time.Now,
-		done:   make(chan struct{}),
-	}, nil
+	c.client = client
+	c.admin = kadm.NewClient(client)
+	return c, nil
 }
 
 // Start запускает цикл чтения в отдельной горутине. Вызывать один раз
@@ -172,8 +193,8 @@ func (c *Consumer) Start(ctx context.Context) {
 	}()
 }
 
-// Stop отменяет опрос, ждёт, пока цикл доработает текущую запись и
-// закоммитит обработанное, и закрывает клиент (он покидает группу). Если ctx
+// Stop отменяет опрос, ждёт, пока воркеры доработают текущие записи и
+// закоммитят обработанное, и закрывает клиент (он покидает группу). Если ctx
 // истёк раньше, клиент закрывается принудительно: необработанное придёт снова
 func (c *Consumer) Stop(ctx context.Context) error {
 	var err error
@@ -182,26 +203,28 @@ func (c *Consumer) Stop(ctx context.Context) error {
 		select {
 		case <-c.done:
 		case <-ctx.Done():
+			c.abortOnce.Do(func() { close(c.abort) })
 			err = fmt.Errorf("wait for consumer loop: %w", ctx.Err())
 		}
 	}
 	// Лаг-gauge опрашивает брокера через этот клиент: после закрытия не трогаем
 	c.stopped.Store(true)
-	c.client.Close()
+	c.client.CloseAllowingRebalance()
 	return err
 }
 
-// run: опрос → обработка пачки по партициям → коммит → AllowRebalance
+// run: опрос → раздача пачки воркерам партиций → AllowRebalance. Обработку
+// цикл не ждёт, иначе одна застрявшая партиция остановила бы остальные
 func (c *Consumer) run(ctx context.Context) {
+	defer c.stopAllWorkers()
+
 	for ctx.Err() == nil {
 		fetches := c.client.PollFetches(ctx)
 		if fetches.IsClientClosed() {
 			return
 		}
 		c.logFetchErrors(ctx, fetches)
-
-		handled := c.processFetches(ctx, fetches)
-		c.commit(ctx, handled)
+		c.dispatch(ctx, fetches)
 		c.client.AllowRebalance()
 
 		// Только ошибки и ни одной записи: брокер недоступен, не крутим цикл
@@ -221,71 +244,36 @@ func (c *Consumer) logFetchErrors(ctx context.Context, fetches kgo.Fetches) {
 	})
 }
 
-// processFetches обрабатывает пачку: на каждую партицию своя горутина (не
-// больше MaxParallel одновременно), внутри партиции записи по порядку.
-// Возвращает по одной последней полностью обработанной записи на партицию
-func (c *Consumer) processFetches(ctx context.Context, fetches kgo.Fetches) []*kgo.Record {
-	var (
-		mu      sync.Mutex
-		handled []*kgo.Record
-		g       errgroup.Group
-	)
-	g.SetLimit(c.cfg.MaxParallel)
-
-	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-		if len(p.Records) == 0 {
-			return
-		}
-		g.Go(func() error {
-			if last := c.processPartition(ctx, p.Records); last != nil {
-				mu.Lock()
-				handled = append(handled, last)
-				mu.Unlock()
-			}
-			return nil
-		})
-	})
-	_ = g.Wait()
-	return handled
-}
-
-// processPartition обрабатывает записи одной партиции по порядку и
-// останавливается на первой, которую не удалось довести до конца (остановка
-// сервиса во время повтора отправки в DLQ). Возвращает последнюю обработанную запись или nil. Оффсет за
-// необработанной записью не уходит никогда
-func (c *Consumer) processPartition(ctx context.Context, records []*kgo.Record) *kgo.Record {
-	var last *kgo.Record
-	for _, rec := range records {
-		if ctx.Err() != nil || !c.processRecord(ctx, rec) {
-			break
-		}
-		last = rec
-	}
-	return last
-}
-
-// commit синхронно коммитит оффсеты: для каждой партиции запись последней
-// обработанной + 1. Контекст отвязан от отмены, чтобы при остановке
-// закоммитить уже сделанное. Ошибка коммита не фатальна: следующий коммит
-// накроет этот, а в худшем случае после рестарта часть записей придёт
-// второй раз, и inbox их отсеет
-func (c *Consumer) commit(ctx context.Context, handled []*kgo.Record) {
-	if len(handled) == 0 {
-		return
-	}
+// commit синхронно коммитит оффсет rec + 1. Контекст отвязан от отмены, чтобы
+// при остановке закоммитить уже сделанное. Ошибка коммита не фатальна:
+// следующий коммит партиции накроет этот, а в худшем случае после рестарта
+// часть записей придёт второй раз, и inbox их отсеет
+func (c *Consumer) commit(ctx context.Context, rec *kgo.Record) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.CommitTimeout)
 	defer cancel()
 
-	if err := c.client.CommitRecords(ctx, handled...); err != nil {
-		c.log.ErrorContext(ctx, "commit offsets failed, records may be redelivered", "error", err)
+	if err := c.client.CommitRecords(ctx, rec); err != nil {
+		c.log.ErrorContext(ctx, "commit offsets failed, records may be redelivered",
+			"partition", rec.Partition, "offset", rec.Offset, "error", err)
 	}
 }
 
 // processRecord доводит одну запись до решения и возвращает true, если
 // оффсет за ней можно коммитить. Повторов обработки нет: ok, duplicate и dlq
-// это окончательные решения. false только при остановке сервиса, пока
-// ждали доступности DLQ
-func (c *Consumer) processRecord(ctx context.Context, rec *kgo.Record) bool {
+// это окончательные решения. false, если воркер остановили раньше: пока ждали
+// места в общем пределе или доступности DLQ. beforeDLQ вызывается перед
+// отправкой в DLQ
+func (c *Consumer) processRecord(ctx context.Context, rec *kgo.Record, beforeDLQ func()) bool {
+	// Место занимаем только на обработку: партиция, которая ждёт DLQ, не должна
+	// отнимать его у остальных
+	select {
+	case c.slots <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+	release := sync.OnceFunc(func() { <-c.slots })
+	defer release()
+
 	// Контекст трассировки из заголовков: consume становится потомком publish.
 	// Отмену при остановке не наследуем: текущую запись дорабатываем
 	spanCtx := c.prop.Extract(context.WithoutCancel(ctx), &headerCarrier{headers: &rec.Headers})
@@ -304,7 +292,9 @@ func (c *Consumer) processRecord(ctx context.Context, rec *kgo.Record) bool {
 	defer span.End()
 
 	res := c.safeHandle(spanCtx, rec)
+	release()
 	if res.Kind == tripcommands.KindDLQ {
+		beforeDLQ()
 		span.SetStatus(codes.Error, res.Reason)
 		span.SetAttributes(attribute.String("error.type", res.Reason))
 		if !c.deliverDLQ(ctx, spanCtx, rec, res) {
