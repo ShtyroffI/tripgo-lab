@@ -11,6 +11,11 @@ var (
 	ErrTripNotFound  = errors.New("trip not found")
 	ErrTripCompleted = errors.New("trip already completed")
 	ErrDriverBusy    = errors.New("driver already has an active trip")
+
+	// ErrDuplicateCommand: команда с таким command_id уже обработана. Это
+	// не сбой, а повторная доставка; в HTTP и gRPC не попадает, её видит
+	// только consumer
+	ErrDuplicateCommand = errors.New("command already processed")
 )
 
 // ValidationError: данные поездки нарушают правило. Несёт поле и причину,

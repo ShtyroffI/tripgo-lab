@@ -503,3 +503,69 @@ func TestFindStaleActiveUsesIndex(t *testing.T) {
 	assert.Contains(t, plan, "Index Scan")
 	assert.Contains(t, plan, "trips_active_stale_idx")
 }
+
+// savedTrip сохраняет поездку: processed_commands ссылается на trips по FK.
+// Строки команд уходят каскадом вместе с поездкой
+func savedTrip(ctx context.Context, t *testing.T) trip.Trip {
+	t.Helper()
+	tr := newTrip(t, uuid.New())
+	cleanup(t, tr.ID)
+	require.NoError(t, testRepo.Save(ctx, tr))
+	return tr
+}
+
+func TestMarkCommandProcessedFirstInsertSecondIgnored(t *testing.T) {
+	ctx := testCtx(t)
+	tr := savedTrip(ctx, t)
+	commandID := uuid.New()
+
+	inserted, err := testRepo.MarkCommandProcessed(ctx, commandID, tr.ID)
+	require.NoError(t, err)
+	assert.True(t, inserted)
+
+	// Повтор: ON CONFLICT DO NOTHING, ошибки 23505 нет
+	inserted, err = testRepo.MarkCommandProcessed(ctx, commandID, tr.ID)
+	require.NoError(t, err)
+	assert.False(t, inserted)
+}
+
+func TestIsCommandProcessedFalseThenTrue(t *testing.T) {
+	ctx := testCtx(t)
+	tr := savedTrip(ctx, t)
+	commandID := uuid.New()
+
+	processed, err := testRepo.IsCommandProcessed(ctx, commandID)
+	require.NoError(t, err)
+	assert.False(t, processed)
+
+	_, err = testRepo.MarkCommandProcessed(ctx, commandID, tr.ID)
+	require.NoError(t, err)
+
+	processed, err = testRepo.IsCommandProcessed(ctx, commandID)
+	require.NoError(t, err)
+	assert.True(t, processed)
+}
+
+func TestMarkCommandProcessedRollsBackWithTransaction(t *testing.T) {
+	ctx := testCtx(t)
+	tr := savedTrip(ctx, t)
+	commandID := uuid.New()
+	errBoom := errors.New("boom")
+
+	err := testTx.Do(ctx, func(ctx context.Context) error {
+		inserted, err := testRepo.MarkCommandProcessed(ctx, commandID, tr.ID)
+		require.NoError(t, err)
+		require.True(t, inserted)
+
+		// Внутри транзакции запись уже видна
+		processed, err := testRepo.IsCommandProcessed(ctx, commandID)
+		require.NoError(t, err)
+		require.True(t, processed)
+		return errBoom
+	})
+	require.ErrorIs(t, err, errBoom)
+
+	processed, err := testRepo.IsCommandProcessed(ctx, commandID)
+	require.NoError(t, err)
+	assert.False(t, processed)
+}

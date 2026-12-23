@@ -14,6 +14,7 @@ const (
 	tripsTable     = "trips"
 	historyTable   = "trip_status_history"
 	positionsTable = "trip_positions"
+	commandsTable  = "processed_commands"
 
 	// colStatus используется и в выборке, и в условиях WHERE
 	colStatus = "status"

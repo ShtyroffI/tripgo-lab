@@ -1,181 +1,168 @@
+// Package push: gRPC-клиент Push Service. Реализует интерфейс pushSender
+// воркера опроса позиций, поэтому смена транспорта с HTTP на gRPC не затрагивает
+// ни usecase, ни воркер
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/ShtyroffI/tripgo-lab/internal/generated/push/v1"
 )
 
-const (
-	pushPath            = "/api/v1/push"
-	kindRequestPosition = "REQUEST_POSITION"
-	// Ограничиваем дочитывание тела ответа перед закрытием, чтобы переиспользовать TCP-соединение
-	// и не зависнуть на слишком большом ответе
-	maxDrainBytes = 4 << 10
-)
+const meterName = "github.com/ShtyroffI/tripgo-lab/internal/gateway/push"
 
-// Config задаёт параметры HTTP-клиента для Push Service
+// Границы корзин гистограммы в секундах: те же, что у rpc.server.duration
+var durationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}
+
+// Config задаёт параметры gRPC-клиента Push Service
 type Config struct {
-	BaseURL        string
+	Addr           string
 	Timeout        time.Duration
 	TracerProvider trace.TracerProvider
+	MeterProvider  metric.MeterProvider
 	Propagator     propagation.TextMapPropagator
+	// DialOptions добавляются к опциям соединения (в тестах: dialer для bufconn)
+	DialOptions []grpc.DialOption
 }
 
-// HTTPError описывает неуспешный HTTP-ответ от Push Service (4xx/5xx),
-// отличая его от сетевых и транспортных ошибок
-type HTTPError struct {
-	StatusCode int
-	RetryAfter time.Duration
+// Error описывает неуспешный ответ Push Service и несёт gRPC-код, чтобы
+// Unavailable, DeadlineExceeded и ResourceExhausted различались в логе
+type Error struct {
+	Code codes.Code
+	Msg  string
+	err  error
 }
 
-// Error возвращает человекочитаемое описание HTTP-ошибки
-func (e *HTTPError) Error() string {
-	if e.RetryAfter > 0 {
-		return fmt.Sprintf("push service returned status %d (retry after %s)", e.StatusCode, e.RetryAfter)
+// Error возвращает описание ошибки с кодом gRPC
+func (e *Error) Error() string {
+	if e.Msg == "" {
+		return fmt.Sprintf("push service: %s", e.Code)
 	}
-	return fmt.Sprintf("push service returned status %d", e.StatusCode)
+	return fmt.Sprintf("push service: %s: %s", e.Code, e.Msg)
 }
 
-// IsClientError сообщает, является ли ответ ошибкой клиента (4xx)
-func (e *HTTPError) IsClientError() bool {
-	return e.StatusCode >= http.StatusBadRequest && e.StatusCode < http.StatusInternalServerError
-}
+// Unwrap отдаёт исходную ошибку gRPC (в том числе для errors.Is с context.DeadlineExceeded)
+func (e *Error) Unwrap() error { return e.err }
 
-// IsServerError сообщает, является ли ответ ошибкой сервера (5xx)
-func (e *HTTPError) IsServerError() bool {
-	return e.StatusCode >= http.StatusInternalServerError
-}
-
-// Client выполняет HTTP-запросы к Push Service
+// Client выполняет gRPC-вызовы Push Service через одно переиспользуемое соединение
 type Client struct {
-	httpClient *http.Client
-	baseURL    string
+	conn    *grpc.ClientConn
+	client  pushv1.PushServiceClient
+	timeout time.Duration
 }
 
-type pushRequest struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID string            `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data,omitempty"`
-}
-
-// New создаёт HTTP-клиент для Push Service с изолированным транспортом и OTel-трейсингом
-func New(cfg Config) *Client {
+// New создаёт клиента: соединение открывается лениво при первом вызове
+// и переиспользуется. Собственные метрики otelgrpc отключены, длительность
+// пишет перехватчик как rpc.client.duration
+func New(cfg Config) (*Client, error) {
 	tp := cfg.TracerProvider
 	if tp == nil {
 		tp = tracenoop.NewTracerProvider()
 	}
-
+	mp := cfg.MeterProvider
+	if mp == nil {
+		mp = metricnoop.NewMeterProvider()
+	}
 	prop := cfg.Propagator
 	if prop == nil {
 		prop = propagation.TraceContext{}
 	}
 
-	var base *http.Transport
-	if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
-		base = defaultTransport.Clone()
-		base.MaxIdleConnsPerHost = 16
-	} else {
-		base = &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout:   5 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSHandshakeTimeout: 5 * time.Second,
-			IdleConnTimeout:     90 * time.Second,
-			MaxIdleConnsPerHost: 16,
-		}
+	duration, err := mp.Meter(meterName).Float64Histogram("rpc.client.duration",
+		metric.WithDescription("Длительность исходящего gRPC-вызова"),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(durationBuckets...))
+	if err != nil {
+		return nil, fmt.Errorf("create rpc.client.duration: %w", err)
 	}
 
-	// Метрики HTTP-клиента отключаем: в сервисе используются только целевые метрики и трейсы
-	transport := otelhttp.NewTransport(
-		base,
-		otelhttp.WithTracerProvider(tp),
-		otelhttp.WithPropagators(prop),
-		otelhttp.WithMeterProvider(metricnoop.NewMeterProvider()),
-		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			return r.Method + " " + pushPath
-		}),
+	opts := make([]grpc.DialOption, 0, 3+len(cfg.DialOptions))
+	opts = append(opts,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+			otelgrpc.WithTracerProvider(tp),
+			otelgrpc.WithPropagators(prop),
+			otelgrpc.WithMeterProvider(metricnoop.NewMeterProvider()),
+		)),
+		grpc.WithChainUnaryInterceptor(durationInterceptor(duration)),
 	)
+	opts = append(opts, cfg.DialOptions...)
+
+	conn, err := grpc.NewClient(cfg.Addr, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("create push grpc client: %w", err)
+	}
 
 	return &Client{
-		httpClient: &http.Client{
-			Timeout:   cfg.Timeout,
-			Transport: transport,
-		},
-		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
-	}
+		conn:    conn,
+		client:  pushv1.NewPushServiceClient(conn),
+		timeout: cfg.Timeout,
+	}, nil
 }
 
-// Close закрывает простаивающие соединения пула HTTP-клиента
-func (c *Client) Close() {
-	c.httpClient.CloseIdleConnections()
+// Close закрывает соединение с Push Service
+func (c *Client) Close() error {
+	return c.conn.Close()
 }
 
 // RequestPosition отправляет команду REQUEST_POSITION водителю для указанной поездки
 func (c *Client) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error {
-	payload := pushRequest{
-		RequestID:   uuid.NewString(),
-		RecipientID: driverID.String(),
-		Kind:        kindRequestPosition,
-		Data: map[string]string{
-			"trip_id": tripID.String(),
-		},
-	}
-
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("marshal push request: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+pushPath, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build push request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 
 	// Выполняем ровно одну попытку без ретраев: политикой повторов управляет вызывающий слой
-	resp, err := c.httpClient.Do(req)
+	_, err := c.client.SendPush(ctx, &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
+		Data:        map[string]string{"trip_id": tripID.String()},
+	})
 	if err != nil {
-		return fmt.Errorf("send push request: %w", err)
+		st, _ := status.FromError(err)
+		return &Error{Code: st.Code(), Msg: st.Message(), err: err}
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
-		_ = resp.Body.Close()
-	}()
+	return nil
+}
 
-	if resp.StatusCode == http.StatusAccepted {
-		return nil
-	}
+// durationInterceptor пишет rpc.client.duration для каждого вызова, включая ошибки.
+// Атрибуты те же, что у rpc.server.duration: значения из запроса в них не попадают
+func durationInterceptor(h metric.Float64Histogram) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		start := time.Now()
+		err := invoker(ctx, method, req, reply, cc, opts...)
 
-	return &HTTPError{
-		StatusCode: resp.StatusCode,
-		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		service, name := splitMethod(method)
+		h.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(
+			attribute.String("rpc.system", "grpc"),
+			attribute.String("rpc.service", service),
+			attribute.String("rpc.method", name),
+			attribute.Int("rpc.grpc.status_code", int(status.Code(err))),
+		))
+		return err
 	}
 }
 
-func parseRetryAfter(raw string) time.Duration {
-	if raw == "" {
-		return 0
+// splitMethod разбирает "/tripgo.push.v1.PushService/SendPush" на сервис и метод
+func splitMethod(fullMethod string) (service, method string) {
+	name := strings.TrimPrefix(fullMethod, "/")
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		return name[:i], name[i+1:]
 	}
-	seconds, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || seconds <= 0 {
-		return 0
-	}
-	return time.Duration(seconds) * time.Second
+	return "", name
 }

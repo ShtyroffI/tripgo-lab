@@ -2,13 +2,13 @@ syntax = "proto3";
 
 package tripgo.trip.v1;
 
-option go_package = "github.com/example/tripgo/gen/trip/v1;tripv1";
+option go_package = "github.com/ShtyroffI/tripgo-lab/internal/generated/trip/v1;tripv1";
 
 import "google/protobuf/timestamp.proto";
 
-// Заготовка контракта для лабораторной работы 4.
-// В отличие от push.proto и trip_events.proto, это ВАШ контракт:
-// его можно и нужно дополнять. Требования — tasks/04-grpc-and-events, §4.1.
+// gRPC-контракт сервиса поездок (лабораторная работа 4).
+// В отличие от push.proto и trip_events.proto, это наш собственный контракт.
+// Повторяет HTTP API: создание, получение и завершение поездки, координаты.
 service TripService {
   rpc CreateTrip(CreateTripRequest) returns (Trip);
   rpc GetTrip(GetTripRequest) returns (Trip);
@@ -74,10 +74,12 @@ message AddPositionRequest {
 }
 
 message ListPositionsRequest {
+  // gRPC повторяет HTTP-контракт, фильтров по времени и лимита в нём нет.
+  // Номера и имена закрыты, чтобы их не занять повторно с другим смыслом.
+  reserved 2, 3, 4;
+  reserved "from", "to", "limit";
+
   string trip_id = 1;
-  google.protobuf.Timestamp from = 2;
-  google.protobuf.Timestamp to = 3;
-  int32 limit = 4;
 }
 
 message ListPositionsResponse {

@@ -56,6 +56,36 @@ func (mr *MocktripRepositoryMockRecorder) AddStatusHistory(ctx, tripID, from, to
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddStatusHistory", reflect.TypeOf((*MocktripRepository)(nil).AddStatusHistory), ctx, tripID, from, to, reason)
 }
 
+// IsCommandProcessed mocks base method.
+func (m *MocktripRepository) IsCommandProcessed(ctx context.Context, commandID uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsCommandProcessed", ctx, commandID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// IsCommandProcessed indicates an expected call of IsCommandProcessed.
+func (mr *MocktripRepositoryMockRecorder) IsCommandProcessed(ctx, commandID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsCommandProcessed", reflect.TypeOf((*MocktripRepository)(nil).IsCommandProcessed), ctx, commandID)
+}
+
+// MarkCommandProcessed mocks base method.
+func (m *MocktripRepository) MarkCommandProcessed(ctx context.Context, commandID, tripID uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkCommandProcessed", ctx, commandID, tripID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// MarkCommandProcessed indicates an expected call of MarkCommandProcessed.
+func (mr *MocktripRepositoryMockRecorder) MarkCommandProcessed(ctx, commandID, tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkCommandProcessed", reflect.TypeOf((*MocktripRepository)(nil).MarkCommandProcessed), ctx, commandID, tripID)
+}
+
 // Save mocks base method.
 func (m *MocktripRepository) Save(ctx context.Context, t trip.Trip) error {
 	m.ctrl.T.Helper()
