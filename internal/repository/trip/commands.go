@@ -9,7 +9,8 @@ import (
 )
 
 // IsCommandProcessed говорит, есть ли команда в inbox (processed_commands).
-// Вызывается внутри транзакции создания, до вставки поездки
+// Вызывается внутри транзакции создания, до вставки поездки, и ещё раз после
+// её отката, если водитель оказался занят
 func (r *Repository) IsCommandProcessed(ctx context.Context, commandID uuid.UUID) (bool, error) {
 	query, args, err := psql.Select("1").
 		From(commandsTable).

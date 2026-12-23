@@ -215,23 +215,56 @@ func TestUsecase_CreateFromCommand_Duplicate(t *testing.T) {
 	require.NotErrorIs(t, err, trip.ErrDriverBusy)
 }
 
+// Водитель занят: после отката inbox проверяется ещё раз, и он решает, дубль
+// это или настоящий конфликт
 func TestUsecase_CreateFromCommand_DriverBusy(t *testing.T) {
 	t.Parallel()
 
-	uc, repo, tx, _ := newUsecase(t)
-	commandID := uuid.New()
+	dbErr := errors.New("db down")
+	tests := []struct {
+		name       string
+		processed  bool
+		recheckErr error
+		want       error
+		notWant    error
+	}{
+		{"new command is a conflict", false, nil, trip.ErrDriverBusy, trip.ErrDuplicateCommand},
+		{"same command won the race", true, nil, trip.ErrDuplicateCommand, trip.ErrDriverBusy},
+		{"recheck failed", false, dbErr, dbErr, trip.ErrDuplicateCommand},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTx)
-	gomock.InOrder(
-		repo.EXPECT().IsCommandProcessed(gomock.Any(), commandID).Return(false, nil),
-		repo.EXPECT().Save(gomock.Any(), gomock.Any()).Return(trip.ErrDriverBusy),
-	)
-	// AddStatusHistory, Mark и метрика не ожидаются
+			uc, repo, tx, _ := newUsecase(t)
+			commandID := uuid.New()
 
-	_, err := uc.CreateFromCommand(t.Context(), commandID, validInput())
+			inTx := false
+			tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, fn func(context.Context) error) error {
+					inTx = true
+					defer func() { inTx = false }()
+					return fn(ctx)
+				},
+			)
+			// AddStatusHistory, Mark и метрика не ожидаются
+			gomock.InOrder(
+				repo.EXPECT().IsCommandProcessed(gomock.Any(), commandID).Return(false, nil),
+				repo.EXPECT().Save(gomock.Any(), gomock.Any()).Return(trip.ErrDriverBusy),
+				repo.EXPECT().IsCommandProcessed(gomock.Any(), commandID).DoAndReturn(
+					func(context.Context, uuid.UUID) (bool, error) {
+						assert.False(t, inTx, "повторная проверка идёт после отката")
+						return tt.processed, tt.recheckErr
+					},
+				),
+			)
 
-	require.ErrorIs(t, err, trip.ErrDriverBusy)
-	require.NotErrorIs(t, err, trip.ErrDuplicateCommand)
+			_, err := uc.CreateFromCommand(t.Context(), commandID, validInput())
+
+			require.ErrorIs(t, err, tt.want)
+			require.NotErrorIs(t, err, tt.notWant)
+		})
+	}
 }
 
 func TestUsecase_CreateFromCommand_MarkRace(t *testing.T) {

@@ -556,7 +556,16 @@ Jaeger в одном трейсе с `POST /api/v1/trips/{tripId}/finish`.
    создаётся;
 2. `trip.New` → `Save` → `AddStatusHistory` (то же тело, что у `Create`);
 3. `MarkCommandProcessed`: `INSERT ... ON CONFLICT (command_id) DO NOTHING`,
-   вставка не прошла (гонка двух доставок) → `ErrDuplicateCommand` и откат.
+   вставка не прошла → `ErrDuplicateCommand` и откат.
+
+**Гонка двух доставок.** Одновременные транзакции с одной командой могут обе
+увидеть пустой inbox. Первая создаёт поездку, вторая ждёт на индексе активной
+поездки и получает `ErrDriverBusy`, до шага 3 она не доходит. Поэтому при
+`ErrDriverBusy` inbox проверяется ещё раз, уже после отката (после ошибки
+`INSERT` транзакция непригодна для запросов): команда там есть →
+`ErrDuplicateCommand`, нет → водитель действительно занят другой поездкой.
+Гонку на настоящем PostgreSQL проверяет
+`TestCreateFromCommand_ConcurrentSameCommand_IsDuplicate` в `internal/e2e`.
 
 Порядок «сначала проверка» важен. Если сначала создать поездку, повтор
 команды упрётся в `trips_one_active_per_driver_idx`, `Save` вернёт
@@ -605,7 +614,7 @@ Jaeger в одном трейсе с `POST /api/v1/trips/{tripId}/finish`.
 | Исход | Когда | Что делаем | `tripgo.commands.consumed` |
 |---|---|---|---|
 | `ok` | поездка создана | коммит | `result=ok` |
-| `duplicate` | `command_id` уже есть в `processed_commands` | коммит, лог `Info` | `result=duplicate` |
+| `duplicate` | `command_id` уже есть в `processed_commands`, в том числе если параллельная доставка успела первой | коммит, лог `Info` | `result=duplicate` |
 | `dlq`, `invalid_json` | тело не JSON, лишние данные после объекта, неверный тип поля | DLQ, коммит, лог `Error` | `result=dlq` |
 | `dlq`, `invalid_payload` | нет `command_id`, `user_id`, `driver_id`, `start_point`, `end_point`, `price`, `issued_at` или координаты, битый UUID, `issued_at` не RFC 3339 | DLQ, коммит | `result=dlq` |
 | `dlq`, `validation_error` | домен отверг данные (диапазон координат, цена и т. д.), та же валидация, что у `POST /api/v1/trips` | DLQ, коммит | `result=dlq` |

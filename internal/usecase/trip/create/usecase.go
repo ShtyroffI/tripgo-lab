@@ -3,6 +3,7 @@ package create
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -71,8 +72,10 @@ func (u *Usecase) CreateFromCommand(ctx context.Context, commandID uuid.UUID, in
 			return err
 		}
 
-		// Проигранная гонка двух доставок: PK processed_commands страхует,
-		// откат уберёт только что вставленную поездку
+		// Команда с тем же id успела пройти для другого водителя: PK
+		// processed_commands страхует, откат уберёт вставленную поездку. Гонку
+		// с тем же водителем ловит resolveDriverBusy: там раньше сработает
+		// индекс активной поездки
 		inserted, err := u.trips.MarkCommandProcessed(ctx, commandID, t.ID)
 		if err != nil {
 			return fmt.Errorf("mark command processed: %w", err)
@@ -82,6 +85,9 @@ func (u *Usecase) CreateFromCommand(ctx context.Context, commandID uuid.UUID, in
 		}
 		return nil
 	})
+	if errors.Is(err, trip.ErrDriverBusy) {
+		err = u.resolveDriverBusy(ctx, commandID, err)
+	}
 	if err != nil {
 		return trip.Trip{}, fmt.Errorf("create trip from command: %w", err)
 	}
@@ -89,6 +95,22 @@ func (u *Usecase) CreateFromCommand(ctx context.Context, commandID uuid.UUID, in
 	u.metrics.TripCreated(ctx)
 	u.log.InfoContext(ctx, "trip created from command", "trip_id", t.ID, "command_id", commandID)
 	return t, nil
+}
+
+// resolveDriverBusy отличает дубль от занятого водителя. Две доставки одной
+// команды могли одновременно увидеть пустой inbox: первая закоммитила поездку,
+// вторая упёрлась в индекс активной поездки. INSERT ждёт исхода первой
+// транзакции, поэтому к этому моменту её command_id уже виден. Вызывать только
+// после отката: после ошибки INSERT транзакция непригодна для запросов
+func (u *Usecase) resolveDriverBusy(ctx context.Context, commandID uuid.UUID, busy error) error {
+	processed, err := u.trips.IsCommandProcessed(ctx, commandID)
+	if err != nil {
+		return fmt.Errorf("recheck command after driver busy: %w", err)
+	}
+	if processed {
+		return trip.ErrDuplicateCommand
+	}
+	return busy
 }
 
 // insertTrip: тело транзакции создания, общее для Create и CreateFromCommand
