@@ -84,6 +84,11 @@ func New(cfg Config) (*Producer, error) {
 		// producer (включён в franz-go по умолчанию) ретраи внутри клиента не
 		// плодят дублей и не переставляют сообщения
 		kgo.RequiredAcks(kgo.AllISRAcks()),
+		// Если запись ушла, а ответ потерялся, идемпотентный producer по
+		// умолчанию не даёт её отменить и ждёт исхода. Нам важнее уложиться в
+		// таймаут, поэтому отмену разрешаем. Цена: повторная отправка
+		// отменённой записи может дать дубль
+		kgo.AllowIdempotentProduceCancellation(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka client: %w", err)
@@ -106,7 +111,8 @@ func (p *Producer) Close() {
 // Publish синхронно отправляет одно сообщение и ждёт подтверждения брокера.
 // Отмена ctx вызывающего не обрывает публикацию (запрос клиента уже может быть
 // закрыт, а поездка завершена), но трейс из ctx сохраняется. Предел один:
-// Config.Timeout
+// Config.Timeout. Ошибка таймаута не значит, что записи нет в топике: брокер
+// мог её принять, а ответ потеряться
 func (p *Producer) Publish(ctx context.Context, topic string, key []byte, headers []Header, value []byte) (err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.timeout)
 	defer cancel()
@@ -146,10 +152,26 @@ func (p *Producer) Publish(ctx context.Context, topic string, key []byte, header
 	// Контекст спана publish уходит в traceparent: consumer продолжит этот трейс
 	p.prop.Inject(ctx, &headerCarrier{headers: &rec.Headers})
 
-	if err := p.client.ProduceSync(ctx, rec).FirstErr(); err != nil {
+	if err := p.produce(ctx, rec); err != nil {
 		return fmt.Errorf("produce to %s: %w", topic, err)
 	}
 	return nil
+}
+
+// produce отправляет запись и ждёт исхода не дольше ctx. ProduceSync не
+// подходит: отмену он замечает не сразу, например после обрыва соединения
+// сначала ждёт обновления метаданных (до 5 с). Буфер канала нужен, чтобы
+// запоздавший ответ не заблокировал клиент
+func (p *Producer) produce(ctx context.Context, rec *kgo.Record) error {
+	done := make(chan error, 1)
+	p.client.Produce(ctx, rec, func(_ *kgo.Record, err error) { done <- err })
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func errorType(err error) string {
