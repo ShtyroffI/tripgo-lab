@@ -604,7 +604,7 @@ Jaeger в одном трейсе с `POST /api/v1/trips/{tripId}/finish`.
 | `ok` | поездка создана | коммит | `result=ok` |
 | `duplicate` | `command_id` уже есть в `processed_commands` | коммит, лог `Info` | `result=duplicate` |
 | `dlq`, `invalid_json` | тело не JSON, лишние данные после объекта, неверный тип поля | DLQ, коммит, лог `Error` | `result=dlq` |
-| `dlq`, `invalid_payload` | нет `command_id`, `user_id`, `driver_id`, `start_point`, `end_point`, `price` или координаты, битый UUID, `issued_at` не RFC 3339 | DLQ, коммит | `result=dlq` |
+| `dlq`, `invalid_payload` | нет `command_id`, `user_id`, `driver_id`, `start_point`, `end_point`, `price`, `issued_at` или координаты, битый UUID, `issued_at` не RFC 3339 | DLQ, коммит | `result=dlq` |
 | `dlq`, `validation_error` | домен отверг данные (диапазон координат, цена и т. д.), та же валидация, что у `POST /api/v1/trips` | DLQ, коммит | `result=dlq` |
 | `dlq`, `driver_busy` | новый `command_id`, но у водителя уже есть активная поездка | DLQ, коммит | `result=dlq` |
 | `dlq`, `processing_error` | любая другая ошибка usecase (бд недоступна, таймаут, обрыв транзакции) и паника обработчика | DLQ, коммит | `result=dlq` |

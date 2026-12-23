@@ -70,7 +70,7 @@ func TestHandle_UnknownFieldsIgnored(t *testing.T) {
 
 	body := `{"command_id":"3a7c1e55-2f90-4b6d-9a11-6d4e0f2b8c73","user_id":"5cb72c04-7650-45c9-a79b-bcdba0631e0c",
 	"driver_id":"8860b315-ec86-42eb-a17c-7c163d721ff5","start_point":{"latitude":1,"longitude":2,"altitude":3},
-	"end_point":{"latitude":1,"longitude":2},"price":10,"new_field":{"x":1}}`
+	"end_point":{"latitude":1,"longitude":2},"price":10,"issued_at":"2026-08-24T12:00:00Z","new_field":{"x":1}}`
 
 	res := h.Handle(context.Background(), msg(body))
 
@@ -155,6 +155,8 @@ func TestHandle_BrokenPayload_GoesToDLQWithoutUsecase(t *testing.T) {
 		{"bad driver_id", replace(`"8860b315-ec86-42eb-a17c-7c163d721ff5"`, `"123"`), tripcommands.ReasonInvalidPayload},
 		{"null user_id", replace(`"5cb72c04-7650-45c9-a79b-bcdba0631e0c"`, `null`), tripcommands.ReasonInvalidPayload},
 		{"no latitude", replace(`"latitude": 59.9398,`, ``), tripcommands.ReasonInvalidPayload},
+		{"no issued_at", removeField("issued_at"), tripcommands.ReasonInvalidPayload},
+		{"null issued_at", replace(`"2026-08-24T12:00:00Z"`, `null`), tripcommands.ReasonInvalidPayload},
 		{"bad issued_at", replace(`"2026-08-24T12:00:00Z"`, `"yesterday"`), tripcommands.ReasonInvalidPayload},
 	}
 	for _, tt := range tests {
@@ -169,15 +171,6 @@ func TestHandle_BrokenPayload_GoesToDLQWithoutUsecase(t *testing.T) {
 			require.Error(t, res.Err)
 		})
 	}
-}
-
-func TestHandle_IssuedAtOptional(t *testing.T) {
-	h, uc := newHandler(t)
-	uc.EXPECT().CreateFromCommand(gomock.Any(), commandID, gomock.Any()).Return(trip.Trip{}, nil)
-
-	res := h.Handle(context.Background(), msg(removeField("issued_at")))
-
-	assert.Equal(t, tripcommands.KindOK, res.Kind)
 }
 
 // removeField убирает верхнеуровневое поле из валидного тела

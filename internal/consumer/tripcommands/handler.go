@@ -173,11 +173,12 @@ func decode(value []byte) (uuid.UUID, model.CreateTripInput, error) {
 	if cmd.Price == nil {
 		return uuid.Nil, model.CreateTripInput{}, invalidPayload("price: required")
 	}
-	// issued_at не нужен для создания, но если он есть, формат обязан быть RFC 3339
-	if cmd.IssuedAt != nil {
-		if _, err := time.Parse(time.RFC3339, *cmd.IssuedAt); err != nil {
-			return uuid.Nil, model.CreateTripInput{}, invalidPayload("issued_at: not an RFC 3339 date-time")
-		}
+	// issued_at не участвует в создании поездки, но по контракту обязателен
+	if cmd.IssuedAt == nil {
+		return uuid.Nil, model.CreateTripInput{}, invalidPayload("issued_at: required")
+	}
+	if _, err := time.Parse(time.RFC3339, *cmd.IssuedAt); err != nil {
+		return uuid.Nil, model.CreateTripInput{}, invalidPayload("issued_at: not an RFC 3339 date-time")
 	}
 
 	return commandID, model.CreateTripInput{
