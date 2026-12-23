@@ -86,7 +86,8 @@ func newEnv(t *testing.T) *env {
 		_ = conn.Close()
 		// Повторный Shutdown безопасен: сервер уже остановлен
 		_ = srv.Shutdown(context.Background())
-		<-served
+		// Если тест уже прочитал результат, канал закрыт и отдаст nil
+		assert.NoError(t, <-served)
 	})
 	return e
 }
